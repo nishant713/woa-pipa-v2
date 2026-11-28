@@ -1,3 +1,40 @@
+## 2026-11-29 02:30: GMU boots, HFI up, bandwidth table built; next blocker is GPU engine 0 start
+
+**Test setup:**
+- Full cycle: `18.RUN_QPEP_CYCLE_GPU5.bat` (signs SMMU and qcdx, rebuilds the PEP from GitHub, gpu5 image).
+- Boot only: `19.RUN_BOOT_GPU5.bat` (uses `kd_extra.txt`).
+- Swap qcdx only: `20.RUN_GPU_SWAP_FAST.bat` (takeown + MD5 check).
+- WinDbg trace points are `bu qcdxkm8250+X ".printf ...; gc"` lines in `kd_cycle_init.txt` (full cycle) and `kd_extra.txt` (boot only). Backups: `.pre_bw`.
+
+**Fixed since 11-26 (in order):**
+1. **RSC handshake.** Skipped in qcdx (`+0x22398` `b +0x22540`). The PDC is enabled with 0x80000001, as Linux does for a650 (`pdc_in_aop`).
+2. **GMU memory.** GmuCached is 16 MB and GmuInternal is at 0x5f000000 (`+0x29b614` / `+0x29b6a4`). The global model constant is forced to 0x71 (`+0x882a0`).
+3. **GMU firmware.** The 0x71 blob inside qcdx (`.rdata` 0x171790) is replaced by linux-firmware `a650_gmu.bin`. That file stays local, in `claude\gmu\`; it is never put on GitHub.
+4. **GMU init result 0x901.** Fixed by writing chipid 0x06050200 to HFI_SFR_ADDR (`+0x2bc938` / `+0x2bc940`). FW_INIT_RESULT is now 0x100. The FW init check is relaxed (`+0x2bca6c`).
+5. **GMU start failed at `+0x2bcd90`** because ctx+0x15dc (the bandwidth table) was 0.
+   - Cause: qcdx queries `GUID_PEP_BCM_INTERFACE` GetDataSize for GFX3D→GFX3D_CFG and GFX3D→EBI1. Our 8250 ICB table has no route for either, so it returned C0000225.
+   - Fixed in the PEP (repo **16a45cd**): it answers these routes with the BCMs Linux uses (ACV/MC0/SH0 for gfx-mem, CN0 for the config port).
+   - Result on hardware: every GMU step passes (bc520, be180, bd6a0, HFI sends, bd5c8, bd950, bdd78).
+
+**Current blocker (run 02:15):**
+- The per-engine start loop at `+0x29c5f8` (8 engines, stride 0x6a8) fails on engine 0 at `+0x29c65c`.
+  - The call is indirect: `blr [eng+0x640]`, with `x0=[eng+0x638]`, `x1=x24` and `x2=eng+0x778`.
+  - The driver logs 0x3299 with idx 0.
+- Then `+0x29ba78` returns C0000001 and adapter start fails (`+0x2941ec` → `+0x2947f8`).
+- The cleanup path then crashes calling a garbage pointer: `+0x2c8130` → `[[ctx+0x3ba0]+0x10f8]+0x20` = 0x0000010100000003. This crash is a consequence, not the cause.
+- Trace points are already prepared in both kd files: `==== ENG start fn=...` (`+0x29c65c`), its return (`+0x29c660`), and `29ba78` enter/ret.
+- **Next test: `19.RUN_BOOT_GPU5.bat`, then kd_b.**
+
+**Still open:**
+- IOCTL 0x88882098 is still answered C0000010 (+0x9498, +0x2b9a0c, +0x285360, +0x2ba0f4), despite PEP c3ca421 / 1f560b3. Check whether those IRPs reach `evt_io_dev_control` at all.
+- 0x7B on the first boot after every full cycle. The ImagePath theory was wrong; a retry works.
+
+**Done this session (besides the GPU):**
+- **Touch dropout fixed** (389f331 / 44f8df6). The cause was ghost contacts that were never lifted. Firmware is re-downloaded only on the 0x77 ESD pattern. Verified stable for 3.5 h.
+- Full-cycle speedups: the build is skipped when the commit is unchanged, and `20.bat` swaps qcdx only.
+
+---
+
 ## 2026-11-25 21:45: GPU — Adreno driver reaches display init; next blocker is PIL (firmware loader) needing VBS trustlets
 
 Local-only binary patches (kona_bsp, re-signed with the pipa test cert by `claude\sign_qcdx.ps1`, launcher `11.RUN_QPEP_CYCLE_GPU_NOSCM.bat`), qcdxkm8250.sys (orig kept as `.orig`):
