@@ -488,6 +488,84 @@ int icb_route_sleep_commands(const icb_bus_t* bus, const char* master, const cha
     return route_commands(bus, master, slave, 0, 1, out, capacity, count);
 }
 
+/* GPU routes the Adreno KMD asks for when it builds the GMU bandwidth table. The generated
+ * route table has no path for them, so they are described here by the BCMs Linux votes for the
+ * same paths (sm8250 interconnect: gfx-mem and the GPU config port). `lx_addr` is the cmd-db
+ * address Linux a650_build_bw_table hard-codes, used only when cmd-db does not resolve the BCM. */
+typedef struct gpu_route_bcm {
+    const char* bcm;
+    uint32_t lx_addr;
+    uint32_t node_width;
+    uint32_t node_ports;
+} gpu_route_bcm_t;
+
+typedef struct gpu_route {
+    const char* master;
+    const char* slave;
+    const gpu_route_bcm_t* bcms;
+    uint32_t bcm_cnt;
+} gpu_route_t;
+
+static const gpu_route_bcm_t g_gpu_ebi_bcms[] = {
+    {"ACV", 0x50000u, 4u, 4u},
+    {"MC0", 0x50004u, 4u, 4u},
+    {"SH0", 0x5007cu, 16u, 4u},
+};
+static const gpu_route_bcm_t g_gpu_cfg_bcms[] = {
+    {"CN0", 0x5003cu, 8u, 1u},
+};
+static const gpu_route_t g_gpu_routes[] = {
+    {"ICBID_MASTER_GFX3D", "ICBID_SLAVE_EBI1", g_gpu_ebi_bcms, 3u},
+    {"ICBID_MASTER_GFX3D", "ICBID_SLAVE_GFX3D_CFG", g_gpu_cfg_bcms, 1u},
+    {"ICBID_MASTER_APPSS_PROC", "ICBID_SLAVE_GFX3D_CFG", g_gpu_cfg_bcms, 1u},
+};
+
+static int gpu_route_commands(const icb_bus_t* bus, const char* ms, const char* ss, uint64_t ab,
+                              uint64_t ib, icb_command_t* out, uint32_t cap, uint32_t* cnt)
+{
+    const gpu_route_t* r = 0;
+    uint32_t i, k;
+    for (i = 0; i < sizeof(g_gpu_routes) / sizeof(g_gpu_routes[0]); ++i)
+        if (str_eq(g_gpu_routes[i].master, ms) && str_eq(g_gpu_routes[i].slave, ss)) {
+            r = &g_gpu_routes[i];
+            break;
+        }
+    if (!r || !bus || !bus->initialized || !out || !cnt || cap < r->bcm_cnt)
+        return 0;
+    for (i = 0; i < r->bcm_cnt; ++i) {
+        const gpu_route_bcm_t* g = &r->bcms[i];
+        const icb_bcm_t* b = 0;
+        const icb_bcm_node_t* node = 0;
+        uint32_t addr = g->lx_addr, data;
+        for (k = 0; k < bus->bcm_cnt && k < icb_bcm_node_cnt; ++k)
+            if (str_eq(icb_bcm_nodes[k].name, g->bcm)) {
+                b = &bus->bcms[k];
+                node = &icb_bcm_nodes[k];
+                break;
+            }
+        if (b && b->address_known)
+            addr = b->address;
+        if (node && node->kind == BCM_KIND_VECTOR) {
+            data = (ab || ib) ? (node->output ? node->output : 0x8u) : 0u;
+            if (data)
+                data |= BCM_VALID;
+        } else {
+            uint64_t unit = (b && b->aux_known && b->unit) ? b->unit : 1000u;
+            uint64_t width = (b && b->aux_known && b->width) ? b->width : g->node_width;
+            uint64_t sib = ceil_scale(ib, width, g->node_width);
+            uint64_t sab = ceil_scale(ab, width, (uint64_t)g->node_width * g->node_ports);
+            uint64_t qib = (sib && sib < unit) ? 1u : sib / unit;
+            uint64_t qab = sab / unit + ((sab % unit) ? 1u : 0u);
+            data = icb_encode_vote(qib, qab);
+        }
+        out[i].address = addr;
+        out[i].data = data | BCM_COMMIT;
+        out[i].completion = 1u;
+    }
+    *cnt = r->bcm_cnt;
+    return 1;
+}
+
 int icb_single_req_commands(const icb_bus_t* bus, const char* master_symbol,
                             const char* slave_symbol, uint64_t ab, uint64_t ib, icb_command_t* out,
                             uint32_t capacity, uint32_t* cnt)
@@ -495,6 +573,10 @@ int icb_single_req_commands(const icb_bus_t* bus, const char* master_symbol,
     icb_client_t only;
     const icb_node_t* m = icb_find_master(master_symbol);
     const icb_node_t* s = icb_find_slave(slave_symbol);
+    if (cnt)
+        *cnt = 0;
+    if (gpu_route_commands(bus, master_symbol, slave_symbol, ab, ib, out, capacity, cnt))
+        return 1;
     if (!m || !s) {
         if (cnt)
             *cnt = 0;
