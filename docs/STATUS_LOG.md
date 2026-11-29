@@ -1,3 +1,21 @@
+## 2026-11-29 11:15: GPU start reaches the zap shader; pipa's secure firmware blocks the non-secure fallback
+
+- After GMU start, qcdx `+0x2b9068` loads the secure GPU firmware `qcdxkmsuc*.mbn` (the zap shader) through PIL (handle ctx+0x1408).
+  - We skip PIL, so the load fails at once, and adapter start fails (C0000001).
+- qcdx has a fallback at `+0x2b4f08..1c`: write RBBM_SECVID_TRUST_CNTL (GPU+0x3D000) = 0 and continue. It is gated by ctx+0x1080 bit 15 / bit 14.
+  - Test with that gate patched out: the trace "about to write SECVID_TRUST_CNTL=0" is the last line, then the tablet hard-freezes and WinDbg can't break in.
+  - So **the secure world (TZ) locks that register: the zap shader must really be loaded.** Patch reverted. The hanging build is kept locally as `qcdxkm8250.sys.zapskip_hangs`.
+- (An earlier freeze in the same test was a debugger artifact: a single-step over a `bu` stalled at `+0x2bd0b8`. The GMU/BW trace points have been removed.)
+- pipa's own Xiaomi-signed `a650_zap.mdt/.b00-.b02/.elf` are now in `claude\vendor\firmware` (local only).
+  - The Kona BSP's `qcdxkmsuc8250.mbn` is also Xiaomi-signed, but it is a different build (785 bytes differ).
+- **Next:** our own zap loader.
+  1. Load the pipa a650_zap into the reserved GPU zap memory.
+  2. Make the SCM PAS calls (init_image / mem_setup / auth_and_reset, pas_id 13) via direct SMC.
+  3. Patch qcdx so it treats the zap as loaded (find what `+0x2b9068` sets on success, so the CP leaves secure mode).
+- Reviewed github.com/DevEslam1/woa-pipa. It is a fork of this repo plus untested AI-written additions. Useful: the idea of using pipa's own Xiaomi-signed a650_zap, and FSA4480/PS5169 register maps for a later USB-C driver.
+
+---
+
 ## 2026-11-29 02:30: GMU boots, HFI up, bandwidth table built; next blocker is GPU engine 0 start
 
 **Test setup:**
