@@ -1,3 +1,17 @@
+## 2026-11-29 12:40: ZAP SHADER LOADED from Windows; GPU start now reaches the CP (command processor)
+
+- pipagpu (3d651ff), at boot: PAS_INIT_IMAGE + PAS_MEM_SETUP(13, 0x8681A000, 0x1000) both succeed, and segment 2 (1676 bytes) is staged.
+- qcdx local patch: the PIL zap loader at `+0x2b9068` is replaced by a 232-byte routine. After GMU start it calls PAS_AUTH_AND_RESET(13) (resuming on "interrupted"), falls back to SET_REMOTE_STATE(resume, 13), and on success sets ctx+0x1080 |= 0x4000 (the driver's own "zap loaded" bit). Backup: `.pre_zapcave`.
+- On hardware: auth_and_reset returns x0=0 x1=0 (after a few dozen "interrupted" resumes), so the **zap shader is up**. GPU start continues past the secure-mode step for the first time.
+- **New failures after that:**
+  1. `+0x2b5520` reads the GPU id at GPU+8; the variant byte is none of 0x42/0x47/0x49/0x51. It logs 0x1183 and sets ctx+0x1130 = -1, so the per-variant register tables (`+0x2b8830`, `+0x2b8760`) are skipped.
+     - Patched: an unknown id now gets variant 0x650001, the A650 entry. That is the same variant qcdx's model 0x57 (the model it detected on pipa) maps to. Backup: `.pre_variant`.
+  2. CP idle wait `+0x1d0e0`: it polls CP_RB_RPTR (GPU+0x2018) and times out. RBBM_STATUS (GPU+0x840) = 0x00800005, so the CP never consumed the ring. Then `+0x2b4040` (ring start) fails, then GPU start fails.
+     - Possible causes: the variant tables (fixed above), or the SQE microcode embedded for model 0x71 is not A650's. If so, swap in linux-firmware `a650_sqe.fw`, as was done for the GMU firmware.
+- **Battery:** the tablet ran down to ~2% during testing and Windows shut down cleanly. Charge in Android, TWRP, or powered off.
+
+---
+
 ## 2026-11-29 11:15: GPU start reaches the zap shader; pipa's secure firmware blocks the non-secure fallback
 
 - After GMU start, qcdx `+0x2b9068` loads the secure GPU firmware `qcdxkmsuc*.mbn` (the zap shader) through PIL (handle ctx+0x1408).
