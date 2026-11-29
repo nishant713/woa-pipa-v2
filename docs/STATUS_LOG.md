@@ -1,3 +1,37 @@
+## 2026-11-29 15:35: GPU core starts, Windows accepts the adapter; blocked on (a) zap secure-mode exit, (b) display plumbing
+
+All of the following are **local** qcdx patches (in `claude\kona_bsp\...\DXKM`, backups `.pre_*`), or **WinDbg edits** in `claude\kd_qcdx_bps.txt` and its helper scripts.
+
+**qcdx patches added today:**
+- **Variant:** an unknown GPU id gets variant 0x650001 (A650) at `+0x2b558c`. The id register reads 0x034e48a3.
+- **SQE:** the model-0x71 SQE microcode (`.rdata` 0x19e580) is replaced by linux-firmware `a650_sqe.fw` (v0x016dd112, 7990 dwords). The size constant at `+0x2b57e4` is now 0x1f36. The CP then consumes its ring.
+- **CP_ME_INIT:** the mask at `+0x2b96c8` is 0x56f → 0x2f (Linux value). This was not the hang, but it is kept.
+- **Video off:** the `DisableVideo` check at `+0x29491c` / `+0x294924` is forced, so Venus engines 3/6/7 are skipped. (Venus was read at its SM8180 wrapper offset +0xE0000, which caused an SEA / 0x124.)
+
+**Findings:**
+1. **Zap shader:** it loads and authenticates (PAS_AUTH_AND_RESET ok). But `CP_SET_SECURE_MODE 0` never finishes: the GPU stays busy with RBBM_STATUS 0x00800005 and CP_SQE_STAT stuck at 0x19f. There is no SMMU fault (STATUS3 = 0; CB FSRs clean).
+   - Debugger bisect: with that packet NOPed (ring dword 30), GPU start, hw init and engine start all succeed.
+   - **This is the core GPU blocker.**
+   - Next: compare the a650 zap requirements with Linux (order: Linux runs auth after CP init, qcdx runs it before; GPU core clock / perf vote at that point; UCHE/GMEM config).
+2. **dxgkrnl post-start rejections and their workarounds** (debugger edits, not yet patched in):
+   - **Display children:** qcdx reports 2 sources / 3 children, child 0 = TypeIntegratedDisplay (DescriptorLength 0xFC). `DpiFdoEnumChildDevices` rejects this with C00000BB. Rewriting child 0 as TypeVideoOutput INTERNAL gets past it.
+   - **Render-only is not possible this way:** reporting 0 sources / 0 children gives C01E0004 (INVALID_DRIVER_MODEL). Making a video child TypeOther gives C000000D / C01E0326.
+   - **QAI type 9** (POWERCOMPONENTPSTATEINFO, a DXGK_POWER_P_COMPONENT of 0x88 bytes) is hard-coded "not implemented" in qcdx. A zeroed success answer is accepted.
+   - With those three edits, **`DpiFdoStartAdapter` returns 0: the Qualcomm adapter is started by Windows.**
+3. **New crash after that:** APC_INDEX_MISMATCH (0x1) in csrss `NtUserInitialize`. One critical region is left entered.
+   - KernelApcDisable is -4 at `DpiFdoStartAdapterThreadImpl+0x2c4` for all 3 adapters, and -1 after `DpiSessionCreateCallback`. So the leak is inside the start-adapter thread routine after the driver start (probably the POST-display-ownership / display handoff path).
+   - qcdx's own Ke*CriticalRegion use is one balanced helper pair (`+0xd9960` / `+0xd9a08`).
+   - DisplayID descriptor queries (QAI 0x13/0x14) fail (no pipa panel description), and `DpiFdoInitializeMipiDsi` returns C00000BB.
+   - **The display side needs pipa's panel description (DSI, 1800x2880 dual-DSI). This is a separate project.**
+
+**Tooling:**
+- WinDbg arms its trace breakpoints only when qcdx loads: `sxe -c "$$<C:/…/kd_qcdx_bps.txt" ld:qcdxkm8250.sys`. Use forward slashes (backslashes are treated as escapes inside quotes). This removed the boot slowdown.
+- The KD limit is 32 breakpoints.
+- Return values are traced with one-shot `bp /1 @lr` helper scripts (`kd_ret*.txt`, `kd_fn\`).
+- qcdx error-log functions are traced live: `+0x10920` / `+0x10960` / `+0x109a0`.
+
+---
+
 ## 2026-11-29 12:40: ZAP SHADER LOADED from Windows; GPU start now reaches the CP (command processor)
 
 - pipagpu (3d651ff), at boot: PAS_INIT_IMAGE + PAS_MEM_SETUP(13, 0x8681A000, 0x1000) both succeed, and segment 2 (1676 bytes) is staged.
