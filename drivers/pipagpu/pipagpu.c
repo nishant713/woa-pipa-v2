@@ -8,6 +8,7 @@
  * Proven step by step by the pipapwr GPU probe.
  */
 #include <ntddk.h>
+#include <ntstrsafe.h>
 
 /* 2026-11-28: 0 = leave GX GDSC collapsed and do not vote MX/GFX from the apps RSC, as Linux does before the GMU
    boots (the GPU RSC/GMU vote and power GX themselves). The GPU RSC handshake (RSCC_CONTROL_ACK bit1) never
@@ -192,10 +193,57 @@ static NTSTATUS ReadFileAll(PCWSTR path, PUCHAR *out, ULONG *len)
     return st;
 }
 
-/* Stage 1 of the zap shader loader (2026-11-29): prove that SCM calls work from Windows and that pipa's TZ
- * accepts pipa's Xiaomi-signed a650_zap metadata. Only PAS_INIT_IMAGE is issued: it authenticates the
- * metadata (ELF header + hash segment) and touches no GPU register. No mem_setup / auth_and_reset /
- * shutdown yet (those may make TZ access the GPU, which is powered down at this point). */
+/* Zap shader loader, split like Linux qcom_mdt_load() + adreno zap_shader_load_mdt():
+ *  here (boot, GPU powered down): PAS_INIT_IMAGE (authenticates the metadata: ELF header + hash segment),
+ *    PAS_MEM_SETUP for the reserved zap region, copy the loadable segments (a650_zap.bNN) into it.
+ *    Stage 1 (2026-11-29 11:41) proved SMC from Windows works and TZ accepts pipa's Xiaomi-signed metadata.
+ *  in qcdxkm8250 (local patch, its PIL zap loader +0x2b9068 replaced): PAS_AUTH_AND_RESET(13) once the GMU
+ *    has the GPU powered, as Linux a6xx_hw_init does; SET_REMOTE_STATE(resume) if the image is already up.
+ * The metadata buffer is never freed (TZ may refer to it until auth). */
+#define ZAP_REGION_PA 0x8681A000ull   /* sm8250.dtsi gpu_mem, inside the UEFI "PIL Reserved" range */
+#define ZAP_REGION_SZ 0x2000u
+
+static BOOLEAN ZapLoadSegments(PUCHAR mdt, ULONG mlen)
+{
+    /* ELF32 (the a650_zap header is ELFCLASS32): e_phoff @28, e_phentsize @42, e_phnum @44;
+       phdr: type, offset, vaddr, paddr, filesz, memsz, flags, align */
+    ULONG phoff, phent, phnum, i, minpa = 0xFFFFFFFF, maxpa = 0, n = 0;
+    PUCHAR reg; LONG64 s; ULONG64 r = 0;
+    if (mlen < 52 || mdt[4] != 1) { LOG("zap: not ELF32"); return FALSE; }
+    phoff = *(ULONG *)(mdt + 28); phent = *(USHORT *)(mdt + 42); phnum = *(USHORT *)(mdt + 44);
+    if (phent < 32 || phoff + phent * phnum > mlen) { LOG("zap: bad phdrs"); return FALSE; }
+    for (i = 0; i < phnum; i++) {
+        ULONG *ph = (ULONG *)(mdt + phoff + i * phent);
+        if (ph[0] != 1 || ((ph[6] >> 24) & 7) == 2) continue;      /* PT_LOAD, not the hash segment */
+        if (ph[3] < minpa) minpa = ph[3];
+        if (ph[3] + ph[5] > maxpa) maxpa = ph[3] + ph[5];
+    }
+    if (maxpa <= minpa) { LOG("zap: no loadable segment"); return FALSE; }
+    maxpa = (maxpa + 0xFFF) & ~0xFFFu;
+    if (maxpa - minpa > ZAP_REGION_SZ) { LOG("zap: image %X > region", maxpa - minpa); return FALSE; }
+    s = Scm(SCM_SVC_PIL, 0x02, 3, GPU_PAS_ID, ZAP_REGION_PA, maxpa - minpa, &r);
+    LOG("zap: PAS_MEM_SETUP(13, %llX, %X) st=%lld res=%llu", ZAP_REGION_PA, maxpa - minpa, s, r);
+    if (s != 0 || r != 0) return FALSE;
+    reg = Map(ZAP_REGION_PA, ZAP_REGION_SZ);
+    if (!reg) { LOG("zap: cannot map region"); return FALSE; }
+    RtlZeroMemory(reg, maxpa - minpa);
+    for (i = 0; i < phnum; i++) {
+        ULONG *ph = (ULONG *)(mdt + phoff + i * phent);
+        WCHAR path[64]; PUCHAR seg = NULL; ULONG slen = 0; NTSTATUS st;
+        if (ph[0] != 1 || ((ph[6] >> 24) & 7) == 2 || !ph[4]) continue;
+        RtlStringCchPrintfW(path, 64, L"\\SystemRoot\\System32\\drivers\\a650_zap.b%02lu", i);
+        st = ReadFileAll(path, &seg, &slen);
+        if (!NT_SUCCESS(st) || slen < ph[4]) { LOG("zap: segment %lu st=%08X len=%lu need %lu", i, st, slen, ph[4]); if (seg) ExFreePoolWithTag(seg, 'zgpP'); MmUnmapIoSpace(reg, ZAP_REGION_SZ); return FALSE; }
+        RtlCopyMemory(reg + (ph[3] - minpa), seg, ph[4]);
+        LOG("zap: segment %lu (%lu bytes) -> %llX", i, ph[4], ZAP_REGION_PA + (ph[3] - minpa));
+        ExFreePoolWithTag(seg, 'zgpP'); n++;
+    }
+    KeMemoryBarrier();
+    MmUnmapIoSpace(reg, ZAP_REGION_SZ);
+    LOG("zap: %lu segment(s) staged; qcdx will call PAS_AUTH_AND_RESET(13) after GMU start", n);
+    return n != 0;
+}
+
 static VOID ZapProbeThread(PVOID ctx)
 {
     PUCHAR mdt = NULL, meta = NULL; ULONG mlen = 0, i; NTSTATUS st = STATUS_UNSUCCESSFUL;
@@ -237,6 +285,7 @@ static VOID ZapProbeThread(PVOID ctx)
     s = Scm(SCM_SVC_PIL, 0x01, 0x82 /* ARGS(2, VAL, RW) */, GPU_PAS_ID, (ULONG64)pa.QuadPart, 0, &r);
     LOG("zap: PAS_INIT_IMAGE(13, meta pa %llX len %lu) st=%lld res=%llu  -> %s", pa.QuadPart, mlen, s, r,
         (s == 0 && r == 0) ? "ACCEPTED (signature ok)" : "rejected");
+    if (s == 0 && r == 0) { ZapLoadSegments(mdt, mlen); meta = NULL; /* keep the metadata for TZ */ }
 out:
     if (meta) MmFreeContiguousMemorySpecifyCache(meta, mlen, MmNonCached);
     if (mdt) ExFreePoolWithTag(mdt, 'zgpP');
