@@ -113,6 +113,136 @@ out:
     if (rsc) MmUnmapIoSpace(rsc, 0x4000);
 }
 
+
+/* ---- Secure world (SCM) calls, as Linux drivers/firmware/qcom/qcom_scm-smc.c does on SM8250 ----
+ * SMCCC 64-bit standard call, owner SIP: x0 = 0x42000000 | svc<<8 | cmd, x1 = arginfo, x2.. = args,
+ * x6 = session (QCOM A6 quirk). Returns x0 = status (0 ok, 1 = interrupted -> resume), x1.. = results.
+ * MSVC has no SMC intrinsic and no inline asm, so the 15-instruction thunk below runs from executable
+ * non-paged pool (no HVCI on pipa). It loads x0..x7 from regs[], executes SMC #0, stores x0..x7 back. */
+static const ULONG g_SmcThunk[] = {
+    0xa9be7bfd, /* stp x29,x30,[sp,#-32]! */  0xf9000bf3, /* str x19,[sp,#16] */  0xaa0003f3, /* mov x19,x0 */
+    0xa9400660, 0xa9410e62, 0xa9421664, 0xa9431e66,   /* ldp x0..x7,[x19..] */
+    0xd4000003, /* smc #0 */
+    0xa9000660, 0xa9010e62, 0xa9021664, 0xa9031e66,   /* stp x0..x7,[x19..] */
+    0xf9400bf3, /* ldr x19,[sp,#16] */  0xa8c27bfd, /* ldp x29,x30,[sp],#32 */  0xd65f03c0 /* ret */
+};
+typedef VOID (*SMC_FN)(ULONG64 *regs);
+static SMC_FN g_Smc;
+
+typedef NTSTATUS (NTAPI *FLUSH_ICACHE_FN)(HANDLE, PVOID, SIZE_T);   /* resolved at run time: a missing import would stop pipagpu loading */
+
+#define SCM_SVC_BOOT 0x01
+#define SCM_SVC_PIL  0x02
+#define SCM_SVC_INFO 0x06
+#define GPU_PAS_ID   13
+
+/* returns x0 (SCM status); *r1 = x1 */
+static LONG64 Scm(ULONG svc, ULONG cmd, ULONG arginfo, ULONG64 a0, ULONG64 a1, ULONG64 a2, ULONG64 *r1)
+{
+    ULONG64 regs[8];
+    ULONG busy = 0;
+    if (!g_Smc) return -1000;
+    for (;;) {
+        RtlZeroMemory(regs, sizeof(regs));
+        regs[0] = 0x42000000ull | (svc << 8) | cmd;
+        regs[1] = arginfo; regs[2] = a0; regs[3] = a1; regs[4] = a2;
+        g_Smc(regs);
+        while (regs[0] == 1) {           /* QCOM_SCM_INTERRUPTED: resume with the session TZ returned in x6 */
+            ULONG64 x6 = regs[6];
+            regs[0] = 1; regs[1] = arginfo; regs[2] = a0; regs[3] = a1; regs[4] = a2; regs[5] = 0; regs[6] = x6; regs[7] = 0;
+            g_Smc(regs);
+        }
+        if ((LONG64)regs[0] == -12 && busy++ < 20) {   /* QCOM_SCM_V2_EBUSY */
+            LARGE_INTEGER d; d.QuadPart = -300000; KeDelayExecutionThread(KernelMode, FALSE, &d); continue;
+        }
+        break;
+    }
+    if (r1) *r1 = regs[1];
+    return (LONG64)regs[0];
+}
+
+static BOOLEAN ScmAvail(ULONG svc, ULONG cmd)
+{
+    ULONG64 r = 0;
+    LONG64 st = Scm(SCM_SVC_INFO, 0x01, 1, 0x02000000ull | (svc << 8) | cmd, 0, 0, &r);
+    LOG("scm: is_call_available(svc %02X cmd %02X) st=%lld res=%llu", svc, cmd, st, r);
+    return st == 0 && r != 0;
+}
+
+static NTSTATUS ReadFileAll(PCWSTR path, PUCHAR *out, ULONG *len)
+{
+    UNICODE_STRING us; OBJECT_ATTRIBUTES oa; IO_STATUS_BLOCK io; HANDLE h; NTSTATUS st;
+    FILE_STANDARD_INFORMATION fi;
+    *out = NULL; *len = 0;
+    RtlInitUnicodeString(&us, path);
+    InitializeObjectAttributes(&oa, &us, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    st = ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+                      FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    if (!NT_SUCCESS(st)) return st;
+    st = ZwQueryInformationFile(h, &io, &fi, sizeof(fi), FileStandardInformation);
+    if (NT_SUCCESS(st) && (fi.EndOfFile.QuadPart == 0 || fi.EndOfFile.QuadPart > 0x100000)) st = STATUS_INVALID_IMAGE_FORMAT;
+    if (NT_SUCCESS(st)) {
+        *len = fi.EndOfFile.LowPart;
+        *out = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, *len, 'zgpP');
+        if (!*out) st = STATUS_INSUFFICIENT_RESOURCES;
+        else st = ZwReadFile(h, NULL, NULL, NULL, &io, *out, *len, NULL, NULL);
+        if (!NT_SUCCESS(st) && *out) { ExFreePoolWithTag(*out, 'zgpP'); *out = NULL; }
+    }
+    ZwClose(h);
+    return st;
+}
+
+/* Stage 1 of the zap shader loader (2026-11-29): prove that SCM calls work from Windows and that pipa's TZ
+ * accepts pipa's Xiaomi-signed a650_zap metadata. Only PAS_INIT_IMAGE is issued: it authenticates the
+ * metadata (ELF header + hash segment) and touches no GPU register. No mem_setup / auth_and_reset /
+ * shutdown yet (those may make TZ access the GPU, which is powered down at this point). */
+static VOID ZapProbeThread(PVOID ctx)
+{
+    PUCHAR mdt = NULL, meta = NULL; ULONG mlen = 0, i; NTSTATUS st = STATUS_UNSUCCESSFUL;
+    PHYSICAL_ADDRESS lo, hi, bnd, pa; ULONG64 r = 0; LONG64 s;
+    UNREFERENCED_PARAMETER(ctx);
+    g_Smc = (SMC_FN)ExAllocatePool2(POOL_FLAG_NON_PAGED_EXECUTE, sizeof(g_SmcThunk), 'cgpP');
+    if (!g_Smc) { LOG("scm: no executable pool"); goto out; }
+    RtlCopyMemory((PVOID)g_Smc, g_SmcThunk, sizeof(g_SmcThunk));
+    {   UNICODE_STRING fn; FLUSH_ICACHE_FN fl;
+        RtlInitUnicodeString(&fn, L"ZwFlushInstructionCache");
+        fl = (FLUSH_ICACHE_FN)MmGetSystemRoutineAddress(&fn);
+        KeMemoryBarrier();
+        if (fl) fl(NtCurrentProcess(), (PVOID)g_Smc, sizeof(g_SmcThunk)); else LOG("scm: ZwFlushInstructionCache not found (fresh pool, continuing)");
+    }
+    LOG("scm: probing secure world (SMC) ...");
+    ScmAvail(SCM_SVC_INFO, 0x01);
+    ScmAvail(SCM_SVC_PIL, 0x01);        /* PAS_INIT_IMAGE */
+    ScmAvail(SCM_SVC_PIL, 0x02);        /* PAS_MEM_SETUP */
+    ScmAvail(SCM_SVC_PIL, 0x05);        /* PAS_AUTH_AND_RESET */
+    ScmAvail(SCM_SVC_BOOT, 0x0a);       /* SET_REMOTE_STATE */
+    s = Scm(SCM_SVC_PIL, 0x07, 1, GPU_PAS_ID, 0, 0, &r);
+    LOG("scm: pas_is_supported(13) st=%lld res=%llu", s, r);
+    for (i = 0; i < 120; i++) {         /* the boot volume is not readable yet when boot drivers start */
+        LARGE_INTEGER d; d.QuadPart = -10000000;
+        st = ReadFileAll(L"\\SystemRoot\\System32\\drivers\\a650_zap.mdt", &mdt, &mlen);
+        if (NT_SUCCESS(st) || (st != STATUS_OBJECT_PATH_NOT_FOUND && st != STATUS_DEVICE_NOT_READY &&
+                               st != STATUS_OBJECT_NAME_NOT_FOUND && st != STATUS_NO_SUCH_DEVICE)) break;
+        if (st == STATUS_OBJECT_NAME_NOT_FOUND && i > 30) break;
+        KeDelayExecutionThread(KernelMode, FALSE, &d);
+    }
+    LOG("zap: a650_zap.mdt st=%08X len=%lu (after %lu s)", st, mlen, i);
+    if (!NT_SUCCESS(st)) goto out;
+    lo.QuadPart = 0; hi.QuadPart = 0xFFFFFFFF; bnd.QuadPart = 0;
+    meta = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(mlen, lo, hi, bnd, MmNonCached);
+    if (!meta) { LOG("zap: no contiguous memory"); goto out; }
+    RtlCopyMemory(meta, mdt, mlen);
+    KeMemoryBarrier();
+    pa = MmGetPhysicalAddress(meta);
+    s = Scm(SCM_SVC_PIL, 0x01, 0x82 /* ARGS(2, VAL, RW) */, GPU_PAS_ID, (ULONG64)pa.QuadPart, 0, &r);
+    LOG("zap: PAS_INIT_IMAGE(13, meta pa %llX len %lu) st=%lld res=%llu  -> %s", pa.QuadPart, mlen, s, r,
+        (s == 0 && r == 0) ? "ACCEPTED (signature ok)" : "rejected");
+out:
+    if (meta) MmFreeContiguousMemorySpecifyCache(meta, mlen, MmNonCached);
+    if (mdt) ExFreePoolWithTag(mdt, 'zgpP');
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
 static VOID Unload(PDRIVER_OBJECT d) { UNREFERENCED_PARAMETER(d); }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
@@ -213,6 +343,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
         /* (2026-11-28) Reading the GPU PDC TCS area past 0xB295514 raised an external abort (WHEA 0x124):
            that part of the PDC is access-protected (AOP-owned), consistent with Linux 'pdc_in_aop' on a650. */
         LOG("probe: done");
+    }
+    {   HANDLE th;
+        if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, ZapProbeThread, NULL))) ZwClose(th);
+        else LOG("zap: thread create failed");
     }
     MmUnmapIoSpace(gcc71, 0x1000); MmUnmapIoSpace(gcc52, 0x1000); MmUnmapIoSpace(gpucc, 0x9000); MmUnmapIoSpace(smmu, 0x1000);
     return STATUS_SUCCESS;
