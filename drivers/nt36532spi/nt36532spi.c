@@ -530,15 +530,19 @@ VOID NtPoll(WDFTIMER t)
     {   /* Drop-out recovery: the NT36532 is flash-less. If it resets (ESD, rail glitch) it loses its firmware and
            the event buffer reads the 0x77 ESD/reset pattern. After ~1 s of that, re-download the
            firmware (at most once every 10 s). */
-        ULONG k, ff = 0, e77 = 1; LARGE_INTEGER now;   /* all-0xFF is NOT a failure: it is the normal idle
-                                                         buffer once a finger has been seen (touches keep coming) */
+        ULONG k, wdt = 1, e77 = 1; LARGE_INTEGER now;   /* all-0xFF is NOT a failure: it is the normal idle
+                                                          buffer once a finger has been seen (touches keep coming) */
         for (k = 0; k < 8; k++) { if (d[k] != 0x77) e77 = 0; }
-        if (e77) c->deadPolls++; else c->deadPolls = 0;
+        /* 2026-12-04: firmware watchdog reset. After a WDT reset the (flash-less) NT36532 has no firmware and the
+           event buffer reads 0xFD/0xFE. Seen in 76 debug sessions: once the heartbeat shows FD, touch never comes
+           back until reboot. Same check as Novatek's nvt_wdt_fw_recovery (point_data[1..6] == our d[0..5]). */
+        for (k = 0; k < 6; k++) { if (d[k] != 0xFD && d[k] != 0xFE) wdt = 0; }
+        if (e77 || wdt) c->deadPolls++; else c->deadPolls = 0;
         KeQuerySystemTimePrecise(&now);
         if (c->deadPolls >= 50 && now.QuadPart - c->lastRecover > 100000000LL) {
             c->lastRecover = now.QuadPart; c->recoveries++;
             LOG("recover #%lu: controller not answering (%s for %lu polls) - re-downloading firmware",
-                c->recoveries, ff ? "all FF" : "0x77", c->deadPolls);
+                c->recoveries, wdt ? "WDT reset pattern 0xFD/0xFE" : "ESD pattern 0x77", c->deadPolls);
             {                          /* release any finger the OS still thinks is down */
                 ULONG m = 0;
                 RtlZeroMemory(&rep, sizeof(rep)); rep.rid = RID_TOUCH;
@@ -556,12 +560,14 @@ VOID NtPoll(WDFTIMER t)
     {   /* heartbeat every ~10 s: shows whether polling, the SPI reads, the controller and the HID reader are alive */
         static LARGE_INTEGER last; LARGE_INTEGER now; KeQuerySystemTimePrecise(&now);
         if (now.QuadPart - last.QuadPart > 100000000LL) {
-            ULONG k, same77 = 1, sameFF = 1, zero = 1;
+            ULONG k, same77 = 1, sameFF = 1, zero = 1, fd = 1;
             for (k = 1; k < 8; k++) { if (d[k] != 0x77) same77 = 0; if (d[k] != 0xFF) sameFF = 0; if (d[k]) zero = 0; }
-            LOG("hb: polls=%lu reads=%lu fail=%lu touches=%lu reports=%lu lifts=%lu dropped(no HID read)=%lu raw=%02X %02X %02X %02X %02X %02X %02X %02X%s%s%s",
+            for (k = 0; k < 6; k++) { if (d[k] != 0xFD && d[k] != 0xFE) fd = 0; }
+            LOG("hb: polls=%lu reads=%lu fail=%lu touches=%lu reports=%lu lifts=%lu dropped(no HID read)=%lu raw=%02X %02X %02X %02X %02X %02X %02X %02X%s%s%s%s recov=%lu",
                 c->hbPolls, c->hbReads, c->hbFail, c->hbTouch, c->hbReports, c->hbLift, c->hbDropped,
                 d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
-                same77 ? " [ESD/reset pattern 0x77]" : "", sameFF ? " [all FF: idle]" : "", zero ? " [zeros]" : "");
+                same77 ? " [ESD/reset pattern 0x77]" : "", sameFF ? " [all FF: idle]" : "", zero ? " [zeros]" : "",
+                fd ? " [WDT reset pattern FD/FE]" : "", c->recoveries);
             last = now;
             c->hbPolls = c->hbReads = c->hbFail = c->hbTouch = c->hbReports = c->hbDropped = c->hbLift = 0;
         }
