@@ -9,7 +9,7 @@ Bring-up notes, patches and tooling for running **Windows 11 Pro ARM64** on the
 > no camera**, and sleep/power management is unfinished. Everything here can brick your device if misused.
 > Back up all partitions first. The current workflow never flashes anything; images are started with `fastboot boot`.
 
-## Status (2026-11-29)
+## Status (2026-12-06)
 | Area | State |
 |---|---|
 | Windows 11 Pro 22621 install + boot | ✅ unattended, boots to desktop |
@@ -17,14 +17,15 @@ Bring-up notes, patches and tooling for running **Windows 11 Pro ARM64** on the
 | **PEP (power engine)** | ✅ own SM8250 port of open-source [QualcommPEP](https://github.com/NikkaGames/QualcommPEP) in [`pep/`](pep/), built by [`qpep/`](qpep/) |
 | UFS, display (UEFI GOP framebuffer), power/volume buttons | ✅ |
 | SPMI, PMIC, PMIC GPIO, ADC, TLMM, QUP I2C/SPI | ✅ |
-| Touch (Novatek NT36532 over SPI) | ✅ own driver [`drivers/nt36532spi`](drivers/nt36532spi), multi-touch, stable (ghost-contact drop-out fixed 2026-11-28) |
+| Touch (Novatek NT36532 over SPI) | ✅ own driver [`drivers/nt36532spi`](drivers/nt36532spi), multi-touch. ⚠️ Keep the GPU driver disabled: its display start resets this TDDI chip (see STATUS_LOG 2026-12-06) |
 | Backlight (KTZ8866) | ✅ own driver [`drivers/ktz8866`](drivers/ktz8866) |
 | Battery gauge | ✅ own driver [`drivers/pipabatt`](drivers/pipabatt); charging behaviour not fully verified |
 | Wi-Fi (QCA6390, PCIe) | ✅ needs `PCI0._CCA = 0` and the SMMU mapping in [`drivers/pipapwr`](drivers/pipapwr) |
 | Bluetooth (QCA6390, UART) | ✅ own driver [`drivers/pipabt`](drivers/pipabt) (firmware download, in-band sleep) |
 | USB host | ⚠️ mouse/keyboard work when kernel debugging over USB is off; Type-C role switching unfinished |
-| **GPU (Adreno 650)** | 🔧 **in progress.** Kona BSP `qcdxkm8250.sys` (patched locally) gets through SMMU, GMU firmware boot, HFI and the bandwidth table; it fails at the first GPU engine start. Screen still uses the basic display driver. See below |
-| Audio (4× AW88261 via ADSP), camera, sensors, sleep/modern standby | ⏳ not started / not working |
+| **GPU (Adreno 650)** | ⏸ **paused.** Patched Kona `qcdxkm8250.sys` gets through SMMU, GMU, HFI, SQE, ME_INIT and zap authentication, but the zap hangs in its first idle wait and the pipeline never retires events. Every Windows-vs-Linux difference found was tested without effect. See [`docs/GPU_FINDINGS.md`](docs/GPU_FINDINGS.md). Driver disabled; basic display driver in use |
+| Audio (4× AW88261 via ADSP), camera, sensors, sleep/modern standby | ⏳ not started / not working (audio works in Linux, see below) |
+| **Ubuntu 26.04 dual boot** | ✅ GRUB menu on the ESP (no PC needed to switch), GPU-accelerated Linux, Wi-Fi, Bluetooth, speakers. See [`docs/LINUX_DUALBOOT.md`](docs/LINUX_DUALBOOT.md) |
 
 Details: [`docs/STATUS_LOG.md`](docs/STATUS_LOG.md) · PEP debugging: [`docs/PEP_FINDINGS.md`](docs/PEP_FINDINGS.md) · Plan: [`docs/ROADMAP.md`](docs/ROADMAP.md) · UEFI build: [`uefi/BUILD.md`](uefi/BUILD.md)
 
@@ -35,7 +36,7 @@ Binary patches to Qualcomm drivers are kept **local only** (not redistributable)
 - qcsmmu must not write SMMU page index 0xFF; PIL/SCM/trustlet waits are bypassed (pipa has no VBS/hypervisor).
 - GMU: A650 model path forced, PDC enabled as Linux does (`pdc_in_aop`), GMU firmware from linux-firmware `a650_gmu.bin`, chipid 0x06050200 in HFI_SFR_ADDR → FW_INIT_RESULT 0x100, HFI up.
 - The driver's bus-bandwidth table comes from the PEP's BCM interface (GFX3D→GFX3D_CFG / EBI1); the PEP answers these with the BCMs Linux uses ([16a45cd](https://github.com/nishant713/woa-pipa-v2/commit/16a45cd)).
-- Next: GPU engine start, then the zap shader (needs secure-world loading without VBS), ring buffer, display handover.
+- Since then (2026-11-29 → 12-06): engine start, SQE, ME_INIT and zap load/authentication all work. The zap then hangs in its first idle wait. The full analysis is in [`docs/GPU_FINDINGS.md`](docs/GPU_FINDINGS.md). Paused.
 
 ## Repository layout
 | Path | Contents |
@@ -50,6 +51,7 @@ Binary patches to Qualcomm drivers are kept **local only** (not redistributable)
 | `docs/` | Status log, roadmap, PEP findings, QUP map |
 | `pep/QualcommPEP/` | QualcommPEP with the SM8250 (`qcpep8250`) port: GCC/ICB/RPMh tables from Linux sm8250 |
 | `qpep/` | Build scripts for the PEP on the Windows PC |
+| `linux/` | Ubuntu side: GRUB boot menu config, UCM audio profile, WirePlumber rule, read-only register dump tools, 26.04 build script |
 | `drivers/` | Own drivers: touch, backlight, battery, Bluetooth, power/SMMU helper (`pipapwr`), GPU power helper (`pipagpu`) |
 | `debug/windbg/` | WinDbg scripts from the early qcpep debugging (see PEP_FINDINGS) |
 | `debug/*.py` | capstone helpers used to disassemble qcpep8250.sys |

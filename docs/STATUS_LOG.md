@@ -1,3 +1,30 @@
+## 2026-12-06: GPU paused; touch dies when the GPU driver starts the display; Ubuntu dual boot polished
+
+**GPU (Adreno 650):** the investigation is paused. Full write-up in [`GPU_FINDINGS.md`](GPU_FINDINGS.md).
+- The zap SQE program hangs in its **first** `WAIT_FOR_IDLE`, after events 4 and 0x31 and before its shader loads.
+  This is confirmed from `CP_SQE_STAT` registers and perf counters (0 compute drawcalls, 0 SP activity).
+- An ordinary `CP_EVENT_WRITE(CACHE_INVALIDATE)` sent before the zap also never retires (PC_DCALL + VPC stay busy).
+  So under the Windows driver's setup the pipeline does not finish events in general.
+- These were tested without effect: GMU firmware (Windows runs v2.1.8, the same as Linux), IFPC off, ACD off,
+  clock gating, qcdx `A6x` registry knobs, GPU_CC/GMU registers against Linux, the secure SMMU route, GBIF/TSB/AO registers.
+- `RBBM_SECVID_TRUST_CNTL` and the SMMU SMRs are hypervisor-guarded: a write freezes the system. The debug bus reads
+  zero while the GPU is secure.
+
+**Touch:** `nt36532spi` (67e67f1) now detects the firmware watchdog-reset pattern (event buffer all 0xFD/0xFE) and
+reloads the firmware.
+- New finding: the reset happens exactly when `qcdxkm8250` starts the display (`DxgkDdiStartDevice`).
+  The NT36532 is a TDDI (touch + display driver in one chip), and after the panel is re-initialised the firmware
+  download never verifies (DLM CRC mismatch, reset state stuck at 0x00), even after 29 attempts.
+- Workaround while the GPU doesn't work: keep the GPU driver from loading (`QCDX` `Start=4`,
+  `scripts/windows/gpu/gpu_driver_off.ps1`, `-Undo` to revert). Windows then uses the basic display driver.
+
+**Ubuntu 26.04 next to Windows** (details in [`LINUX_DUALBOOT.md`](LINUX_DUALBOOT.md)):
+- GRUB graphical boot menu on the ESP replaces the fallback loader. Windows/Ubuntu can be chosen with the volume and power keys.
+- The Wi-Fi fix drops `WLAN_EN` in GRUB before Linux starts.
+- Fresh 26.04 install (debootstrap), later merged with the old 25.04 partition (47 GB). The GPU is accelerated in Linux.
+- Bluetooth: `local-bd-address` in the DTB (the chip only has a placeholder address).
+- Speakers: a UCM profile (`MultiMedia1 → TERT_TDM_RX_0`) plus a WirePlumber S16LE rule; a volume cap is still to do.
+
 ## 2026-11-29 15:35: GPU core starts, Windows accepts the adapter; blocked on (a) zap secure-mode exit, (b) display plumbing
 
 All of the following are **local** qcdx patches (in `claude\kona_bsp\...\DXKM`, backups `.pre_*`), or **WinDbg edits** in `claude\kd_qcdx_bps.txt` and its helper scripts.

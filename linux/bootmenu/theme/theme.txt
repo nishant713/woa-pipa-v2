@@ -1,0 +1,77 @@
+# Pipa boot menu theme (Claude). Generic icons, DejaVu fonts. Layout in % so portrait or landscape both work.
+title-text: ""
+desktop-image: "bg.png"
+desktop-image-scale-method: "stretch"
+desktop-color: "#0c1020"
+terminal-font: "DejaVu Sans Regular 40"
+terminal-left: "5%"
+terminal-top: "5%"
+terminal-width: "90%"
+terminal-height: "90%"
+
++ label {
+    top = 8%
+    left = 0
+    width = 100%
+    height = 140
+    align = "center"
+    text = "Xiaomi Pad 6"
+    font = "DejaVu Sans Bold 110"
+    color = "#ffffff"
+}
+
++ label {
+    top = 8%+150
+    left = 0
+    width = 100%
+    height = 80
+    align = "center"
+    text = "Choose a system"
+    font = "DejaVu Sans Regular 56"
+    color = "#9fb0c8"
+}
+
++ boot_menu {
+    left = 12%
+    top = 24%
+    width = 76%
+    height = 56%
+    item_font = "DejaVu Sans Bold 72"
+    selected_item_font = "DejaVu Sans Bold 72"
+    item_color = "#c8d2e0"
+    selected_item_color = "#ffffff"
+    icon_width = 130
+    icon_height = 130
+    item_icon_space = 60
+    item_height = 170
+    item_padding = 24
+    item_spacing = 80
+    item_pixmap_style = "item_*.png"
+    selected_item_pixmap_style = "sel_*.png"
+    scrollbar = false
+}
+
++ progress_bar {
+    id = "__timeout__"
+    left = 12%
+    top = 80%
+    width = 76%
+    height = 56
+    font = "DejaVu Sans Regular 40"
+    text_color = "#ffffff"
+    fg_color = "#408cff"
+    bg_color = "#1c2438"
+    border_color = "#2c3a58"
+    text = "@TIMEOUT_NOTIFICATION_MIDDLE@"
+}
+
++ label {
+    top = 88%
+    left = 0
+    width = 100%
+    height = 60
+    align = "center"
+    text = "Volume Up / Down: move      Power: start"
+    font = "DejaVu Sans Regular 40"
+    color = "#7f8fa8"
+}
