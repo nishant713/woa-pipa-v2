@@ -1,3 +1,22 @@
+## 2026-12-11 01:15: desktop on the Adreno with the elish-based stack; Wi-Fi works again; rotation in progress
+
+**GPU:** the desktop now runs on the Adreno 650 through a port of the WOA-AT-ELISH stack (separate bring-up service,
+WDDM kernel driver, Mesa d3d10umd → zink → turnip). Details, measurements and open items in
+[`GPU_ELISH_PORT.md`](GPU_ELISH_PORT.md). The elish-derived code stays local (no licence); the one-step test-cycle
+scripts are in `scripts/windows/gpuport` (`39` fetch logs + install builds + arm the GPU display test, `42` = 39 +
+WinDbg + fastboot boot, `44` boot only).
+- Busy desktop frames ~25 ms (was 38–49 ms), GPU waits <1 ms, Start/taskbar icon shifting fixed.
+- Open: Quick Settings icons (tessellation shaders not translated yet), screen rotation, GPU up only ~40 s after boot.
+- Qualcomm `qcdxkm8250` path: `_HRV` 0x0D10 (as instantnoodle-woa) tested 10 Dec, same zap stall.
+
+**Wi-Fi works again.** A 4 Dec "Code 56" fix script had overwritten pipa's own board data file (`bd_pipa255.elf`) with
+the generic reference-board `bdwlan.*` of the Qualcomm package: scans and open networks associated, but WPA failed and
+open networks had no internet. `scripts/windows/RUN_WIFI_BDF_PIPA.bat` (`wifi_bdf_offline.ps1`) puts pipa's file back.
+Marking the PCIe root complex non-coherent in IORT made no difference (PCI0 `_CCA=0` was already set).
+
+**Touch:** the NT36532 TDDI controller still sometimes resets itself (watchdog) and the firmware reload never
+verifies (DLM CRC). Seen once on the elish stack right after Wi-Fi started working; parked for now.
+
 ## 2026-12-06: GPU paused; touch dies when the GPU driver starts the display; Ubuntu dual boot polished
 
 **GPU (Adreno 650):** the investigation is paused. Full write-up in [`GPU_FINDINGS.md`](GPU_FINDINGS.md).

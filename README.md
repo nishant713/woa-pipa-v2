@@ -20,10 +20,10 @@ Bring-up notes, patches and tooling for running **Windows 11 Pro ARM64** on the
 | Touch (Novatek NT36532 over SPI) | ✅ own driver [`drivers/nt36532spi`](drivers/nt36532spi), multi-touch. ⚠️ Keep the GPU driver disabled: its display start resets this TDDI chip (see STATUS_LOG 2026-12-06) |
 | Backlight (KTZ8866) | ✅ own driver [`drivers/ktz8866`](drivers/ktz8866) |
 | Battery gauge | ✅ own driver [`drivers/pipabatt`](drivers/pipabatt); charging behaviour not fully verified |
-| Wi-Fi (QCA6390, PCIe) | ✅ needs `PCI0._CCA = 0` and the SMMU mapping in [`drivers/pipapwr`](drivers/pipapwr) |
+| Wi-Fi (QCA6390, PCIe) | ✅ needs `PCI0._CCA = 0`, the SMMU mapping in [`drivers/pipapwr`](drivers/pipapwr) and **pipa's own board data** (`bd_pipa255.elf` as `bdwlan.*`, [`scripts/windows/RUN_WIFI_BDF_PIPA.bat`](scripts/windows/RUN_WIFI_BDF_PIPA.bat)); the generic reference-board file breaks WPA and internet |
 | Bluetooth (QCA6390, UART) | ✅ own driver [`drivers/pipabt`](drivers/pipabt) (firmware download, in-band sleep) |
 | USB host | ⚠️ mouse/keyboard work when kernel debugging over USB is off; Type-C role switching unfinished |
-| **GPU (Adreno 650)** | ⏸ **paused.** Patched Kona `qcdxkm8250.sys` gets through SMMU, GMU, HFI, SQE, ME_INIT and zap authentication, but the zap hangs in its first idle wait and the pipeline never retires events. Every Windows-vs-Linux difference found was tested without effect. See [`docs/GPU_FINDINGS.md`](docs/GPU_FINDINGS.md). Driver disabled; basic display driver in use |
+| **GPU (Adreno 650)** | 🚧 **desktop runs on the GPU** with a port of the WOA-AT-ELISH stack (bring-up service + WDDM KMD + Mesa zink/turnip D3D11 UMD; kept local, no licence). ~25 ms busy frames; Quick Settings icons and screen rotation still wrong. See [`docs/GPU_ELISH_PORT.md`](docs/GPU_ELISH_PORT.md). The Qualcomm `qcdxkm8250` path stays stuck in the zap ([`docs/GPU_FINDINGS.md`](docs/GPU_FINDINGS.md)) |
 | Audio (4× AW88261 via ADSP), camera, sensors, sleep/modern standby | ⏳ not started / not working (audio works in Linux, see below) |
 | **Ubuntu 26.04 dual boot** | ✅ GRUB menu on the ESP (no PC needed to switch), GPU-accelerated Linux, Wi-Fi, Bluetooth, speakers. See [`docs/LINUX_DUALBOOT.md`](docs/LINUX_DUALBOOT.md) |
 
@@ -37,6 +37,7 @@ Binary patches to Qualcomm drivers are kept **local only** (not redistributable)
 - GMU: A650 model path forced, PDC enabled as Linux does (`pdc_in_aop`), GMU firmware from linux-firmware `a650_gmu.bin`, chipid 0x06050200 in HFI_SFR_ADDR → FW_INIT_RESULT 0x100, HFI up.
 - The driver's bus-bandwidth table comes from the PEP's BCM interface (GFX3D→GFX3D_CFG / EBI1); the PEP answers these with the BCMs Linux uses ([16a45cd](https://github.com/nishant713/woa-pipa-v2/commit/16a45cd)).
 - Since then (2026-11-29 → 12-06): engine start, SQE, ME_INIT and zap load/authentication all work. The zap then hangs in its first idle wait. The full analysis is in [`docs/GPU_FINDINGS.md`](docs/GPU_FINDINGS.md). Paused.
+- 2026-12-08 → 12-11: switched to the elish-based stack, which drives the desktop on the Adreno ([`docs/GPU_ELISH_PORT.md`](docs/GPU_ELISH_PORT.md)).
 
 ## Repository layout
 | Path | Contents |
