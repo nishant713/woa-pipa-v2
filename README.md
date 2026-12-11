@@ -5,7 +5,7 @@ Bring-up notes, patches and tooling for running **Windows 11 Pro ARM64** on the
 [Project Silicium Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) UEFI and the
 [WOA-Project Kona BSP](https://github.com/WOA-Project/windows_silicon_qcom_kona).
 
-> ⚠️ Experimental. Usable as a desktop with touch, Wi-Fi and Bluetooth, but **no GPU acceleration, no audio,
+> ⚠️ Experimental. Usable as a desktop with touch, Wi-Fi, Bluetooth and a GPU-accelerated desktop (see below), but **no audio,
 > no camera**, and sleep/power management is unfinished. Everything here can brick your device if misused.
 > Back up all partitions first. The current workflow never flashes anything; images are started with `fastboot boot`.
 
@@ -23,7 +23,7 @@ Bring-up notes, patches and tooling for running **Windows 11 Pro ARM64** on the
 | Wi-Fi (QCA6390, PCIe) | ✅ needs `PCI0._CCA = 0`, the SMMU mapping in [`drivers/pipapwr`](drivers/pipapwr) and **pipa's own board data** (`bd_pipa255.elf` as `bdwlan.*`, [`scripts/windows/RUN_WIFI_BDF_PIPA.bat`](scripts/windows/RUN_WIFI_BDF_PIPA.bat)); the generic reference-board file breaks WPA and internet |
 | Bluetooth (QCA6390, UART) | ✅ own driver [`drivers/pipabt`](drivers/pipabt) (firmware download, in-band sleep) |
 | USB host | ⚠️ mouse/keyboard work when kernel debugging over USB is off; Type-C role switching unfinished |
-| **GPU (Adreno 650)** | 🚧 **desktop runs on the GPU** with a port of the WOA-AT-ELISH stack (bring-up service + WDDM KMD + Mesa zink/turnip D3D11 UMD; kept local, no licence). ~25 ms busy frames; Quick Settings icons and screen rotation still wrong. See [`docs/GPU_ELISH_PORT.md`](docs/GPU_ELISH_PORT.md). The Qualcomm `qcdxkm8250` path stays stuck in the zap ([`docs/GPU_FINDINGS.md`](docs/GPU_FINDINGS.md)) |
+| **GPU (Adreno 650)** | 🚧 **desktop runs on the GPU** with a port of the WOA-AT-ELISH stack (bring-up service + WDDM KMD + Mesa zink/turnip D3D11 UMD; kept local, no licence). Smooth (46–59 fps on a busy desktop after fixing CPU and DDR clocks), all four screen orientations; Quick Settings icons still wrong. See [`docs/GPU_ELISH_PORT.md`](docs/GPU_ELISH_PORT.md). The Qualcomm `qcdxkm8250` path stays stuck in the zap ([`docs/GPU_FINDINGS.md`](docs/GPU_FINDINGS.md)) |
 | Audio (4× AW88261 via ADSP), camera, sensors, sleep/modern standby | ⏳ not started / not working (audio works in Linux, see below) |
 | **Ubuntu 26.04 dual boot** | ✅ GRUB menu on the ESP (no PC needed to switch), GPU-accelerated Linux, Wi-Fi, Bluetooth, speakers. See [`docs/LINUX_DUALBOOT.md`](docs/LINUX_DUALBOOT.md) |
 
@@ -37,7 +37,7 @@ Binary patches to Qualcomm drivers are kept **local only** (not redistributable)
 - GMU: A650 model path forced, PDC enabled as Linux does (`pdc_in_aop`), GMU firmware from linux-firmware `a650_gmu.bin`, chipid 0x06050200 in HFI_SFR_ADDR → FW_INIT_RESULT 0x100, HFI up.
 - The driver's bus-bandwidth table comes from the PEP's BCM interface (GFX3D→GFX3D_CFG / EBI1); the PEP answers these with the BCMs Linux uses ([16a45cd](https://github.com/nishant713/woa-pipa-v2/commit/16a45cd)).
 - Since then (2026-11-29 → 12-06): engine start, SQE, ME_INIT and zap load/authentication all work. The zap then hangs in its first idle wait. The full analysis is in [`docs/GPU_FINDINGS.md`](docs/GPU_FINDINGS.md). Paused.
-- 2026-12-08 → 12-11: switched to the elish-based stack, which drives the desktop on the Adreno ([`docs/GPU_ELISH_PORT.md`](docs/GPU_ELISH_PORT.md)).
+- 2026-12-08 → 12-11: switched to the elish-based stack, which drives the desktop on the Adreno smoothly, in every orientation ([`docs/GPU_ELISH_PORT.md`](docs/GPU_ELISH_PORT.md)).
 
 ## Repository layout
 | Path | Contents |

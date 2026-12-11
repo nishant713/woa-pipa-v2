@@ -1,4 +1,4 @@
-# GPU: the elish-based stack on pipa (status 11 Dec 2026)
+# GPU: the elish-based stack on pipa (status 11 Dec 2026, 18:00)
 
 The Adreno 650 now drives the desktop. The stack is a port of the **WOA-AT-ELISH** GPU work (Xiaomi Pad 5 Pro, also SM8250):
 
@@ -43,6 +43,13 @@ All changes are switchable with options in `C:\elish\options.txt` (written by th
 | UMD `ELISH_SYNC_RES`: a buffer WRITE_DISCARD waits only for that buffer, not for all GPU work. | Together with `ELISH_PARTIAL`: busy frames 38–49 → ~25 ms, GPU waits 10–15 → <1 ms. |
 | UMD `ELISH_GDI_EXACT`: compare every row of app windows each frame (was every 8th row). | Fixes the Start/taskbar icons shifting on hover; ~+3.5 ms/frame. |
 
+| pipagpu: **CPU clocks.** Nothing on Windows/pipa scales CPU frequency (the PEP's CPU DCVS is off on SM8250), so the gold and prime cores stayed at their **minimum** (710 / 845 MHz) as left by UEFI. pipagpu now writes the SM8250 EPSS perf-state registers (`qcom,sm8250-cpufreq-epss` layout: LUT 0x100 + 4·i, perf state 0x320, per-core when DCVS ctrl 0xB0 bit 0) for L3 and the three clusters. Registry `L3Mhz`, `CpuSilverMhz`, `CpuGoldMhz`, `CpuPrimeMhz`. | L3 1.61 GHz, silver 1.80, gold 2.42, prime 2.36 GHz. Busy desktop 7–10 → 21–30 fps. |
+| pipagpu: **DDR / LLCC bandwidth vote through the GMU.** Linux sends A650 a single "off" bandwidth level. pipagpu now builds a two-level GMU bandwidth table like Linux's `a6xx_generate_bw_table` (BCMs SH0, MC0, ACV; addresses and unit/width/VCD read from the tablet's cmd-db at 0x80860000) and votes level 1 with the GPU frequency. Registry `DdrKBps` (0 = old table). | Memory copy ~7× faster; busy desktop **46–59 fps, almost no frames over 50 ms** ("very smooth"). |
+
+**The big win was clocks, not the GPU:** CPUs and DDR sat at their lowest levels because nothing on this Windows
+setup raises them. Both are now fixed at high levels from boot; there is no idle scaling or thermal throttling from
+our side yet, so expect more heat and battery drain (a simple governor is the next step).
+
 Transparency effects were also switched off in Windows during these tests, which helps on its own.
 
 Findings along the way:
@@ -51,15 +58,21 @@ Findings along the way:
   anything up: DWM was GPU-bound.
 - The KMD runs from the DriverStore (INF DIRID 13), not `System32\drivers`; the cycle script installs it there.
 
+## Screen rotation (works, 11 Dec)
+All four orientations work. What it took:
+- Windows sets landscape on this portrait panel by pinning **ROTATE90 together with the native portrait source mode
+  (1800x2880)**; DWM then renders the rotated desktop itself into same-size primaries. The KMD offered only a
+  2880x1800 source mode under a pinned 90°, so Windows committed an empty VidPn and reverted. Fix: offer only the
+  portrait source mode, with Identity/90/180/270 on every path.
+- Primaries carry their rotation from the UMD to the KMD (DescribeAllocation reports it); without it DWM fail-fasts
+  (0xC00001AD) on portrait-flipped.
+- The UMD must not rotate DWM's frame again (DWM already pre-rotates); option `ELISH_ROT_NO180=1`.
+- The GPU display is now permanent across boots (the test scripts used to arm it for one boot only).
+
 ## Open
 - **Quick Settings icons small/missing** (only on the GPU path; fine on Basic Display). DWM creates hull and domain
   shaders at that moment; the UMD's tessellation (and compute) shader translators are still stubs, so those draws
   come out empty. Needs an HS/DS → TGSI translator.
-- **Rotation:** the KMD now offers all four orientations and the UMD has a rotation pass (separate pipe context:
-  draw rotated into a portrait texture, copy to the framebuffer). In the first try, switching to portrait-flipped made
-  DWM fail-fast (0xC00001AD) after creating its rotated primaries. In the second try (primaries described with their
-  rotation) Windows accepted the mode change, but the picture did not change orientation (landscape) and touch input
-  was rotated while the picture stayed put (portrait-flipped). The logs of that run still have to be read.
 - Touch controller watchdog resets (TDDI) and recovery that never verifies; parked.
 - GPU bring-up still ~40 s after boot (lgs3137 does it in the KMD in <100 ms).
-- Nothing votes DDR bandwidth for the GPU on Windows.
+- CPU/DDR at fixed high levels: add a simple load-based governor and a thermal check.

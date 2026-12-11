@@ -1,4 +1,4 @@
-# Claude: pipa GPU port - one Mass Storage step per test (tablet in UEFI Mass Storage).
+﻿# Claude: pipa GPU port - one Mass Storage step per test (tablet in UEFI Mass Storage).
 #   1. fetches everything from the last run   -> claude\logs\run_<time>\ (+ summary.txt)
 #   2. moves the tablet-side logs/dumps aside -> C:\elish\old\<time>\ (next run starts clean; nothing deleted)
 #   3. installs new builds from gpuport\next\ -> System32 (old files renamed .pipa-old-<time>)
@@ -34,10 +34,11 @@ function Move-Aside($path, $destDir) {
 }
 
 if ($Mode -eq '') {
-  Write-Host 'pipa test cycle.  Enter = fetch logs + install gpuport\next + arm display test'
-  Write-Host '                  O     = fetch logs + install + display test OFF (normal screen)'
+  Write-Host 'pipa test cycle.  Enter = fetch logs + install gpuport\next + GPU display ON permanently'
+  Write-Host '                  T     = same, but the GPU display only for ONE boot (the boot guard undoes it after)'
+  Write-Host '                  O     = fetch logs + install + GPU display OFF (Basic Display)'
   $a = Read-Host 'Choice'
-  $Mode = if ($a -match '^[oO]') { 'off' } else { 'on' }
+  $Mode = if ($a -match '^[oO]') { 'off' } elseif ($a -match '^[tT]') { 'test' } else { 'on' }
 }
 
 cmd /c "reg unload $MOUNT >nul 2>&1"
@@ -190,7 +191,7 @@ if (-not (Test-Path "$W\Windows\System32\Tasks\pipa_umd_reset")) {
 }
 
 # ---------------------------------------------------------------- 4. registry: arm or undo
-step ("4. display test " + $(if ($Mode -eq 'off') { 'OFF' } else { 'ARMED for the next boot' }))
+step ("4. GPU display " + $(if ($Mode -eq 'off') { 'OFF' } elseif ($Mode -eq 'test') { 'ARMED for one boot' } else { 'ON (permanent)' }))
 Copy-Item $hive (Join-Path $dst 'SYSTEM_before') -Force
 cmd /c "reg load $MOUNT `"$hive`" >nul 2>&1"
 if ($LASTEXITCODE -ne 0) { throw 'could not load the tablet SYSTEM hive' }
@@ -201,11 +202,18 @@ if ($Mode) { $hargs += @('-Mode', $Mode) }
 if ($LASTEXITCODE) { throw 'offline registry edit failed (pipa_hive_edit.ps1)' }
 
 # boot-guard flags: armed = the guard keeps the test for exactly one boot
+# 11 Dec: mode 'on' (default, also 42) = permanent (display_permanent.flag: the guard undoes nothing);
+# 'test' = one boot; 'off' removes both
 if ($Mode -eq 'off') {
-  foreach ($n in 'disp_try.flag', 'dwm_try.flag') { if (Test-Path "$E\$n") { Move-Item "$E\$n" "$E\$n.used_$stamp" -Force } }
+  foreach ($n in 'disp_try.flag', 'dwm_try.flag', 'display_permanent.flag') { if (Test-Path "$E\$n") { Move-Item "$E\$n" "$E\$n.used_$stamp" -Force } }
 } else {
   'armed' | Set-Content "$E\dwm_try.flag"
   'armed' | Set-Content "$E\disp_try.flag"
+  if ($Mode -eq 'test') {
+    if (Test-Path "$E\display_permanent.flag") { Move-Item "$E\display_permanent.flag" "$E\display_permanent.flag.used_$stamp" -Force }
+  } else {
+    'permanent' | Set-Content "$E\display_permanent.flag"
+  }
 }
 
 cleanup
@@ -214,6 +222,7 @@ Write-Host '---------------------------------------------------------------' -Fo
 Get-Content $sum | Select-Object -Last 25
 Write-Host '---------------------------------------------------------------' -ForegroundColor Green
 if ($Mode -eq 'off') { Write-Host 'Done. Display test OFF - boot Windows normally.' -ForegroundColor Green }
-else { Write-Host 'Done. Boot Windows: this boot runs the display test (the next boot after it reverts by itself).' -ForegroundColor Green }
+elseif ($Mode -eq 'test') { Write-Host 'Done. Boot Windows: this boot runs the display test (the next boot after it reverts by itself).' -ForegroundColor Green }
+else { Write-Host 'Done. GPU display is ON permanently (39 + O turns it off).' -ForegroundColor Green }
 Write-Host "Logs of the last run: $dst"
 if ($env:PIPA_NOPAUSE -ne '1') { Read-Host 'Enter to close' }

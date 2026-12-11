@@ -35,9 +35,23 @@ if (Test-Path $envf) {
       foreach ($ln in Get-Content $envf) {
         if ($ln -notmatch '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$') { continue }
         $nm = $Matches[1]; $val = $Matches[2].Trim()
+        if ($nm -like 'PIPAGPU_*') { continue }   # handled below (pipagpu\Parameters, DWORD)
         if ($val -eq '') { Remove-ItemProperty -Path $ek -Name $nm -ErrorAction SilentlyContinue }
         else { Set-ItemProperty -Path $ek -Name $nm -Value $val -Type String }
       }
+    }
+  }
+  # PIPAGPU_<Name>=<number>: Services\pipagpu\Parameters\<Name> as a DWORD (e.g. PIPAGPU_DelaySeconds,
+  # PIPAGPU_GpuLevel); empty value removes it (pipagpu's default)
+  foreach ($cs in $sets) {
+    $pk2 = Join-Path $cs.PSPath 'Services\pipagpu\Parameters'
+    foreach ($ln in Get-Content $envf) {
+      if ($ln -notmatch '^\s*PIPAGPU_([A-Za-z0-9_]+)\s*=(.*)$') { continue }
+      $nm = $Matches[1]; $val = $Matches[2].Trim()
+      if (-not (Test-Path $pk2)) { New-Item -Path $pk2 -Force | Out-Null }
+      if ($val -eq '') { Remove-ItemProperty -Path $pk2 -Name $nm -ErrorAction SilentlyContinue }
+      else { Set-ItemProperty -Path $pk2 -Name $nm -Value ([int]$val) -Type DWord }
+      Write-Host "$($cs.PSChildName): pipagpu $nm = $val" -ForegroundColor Green
     }
   }
   # C:\elish\options.txt: what the driver reads first (registry edits made offline can be undone by the

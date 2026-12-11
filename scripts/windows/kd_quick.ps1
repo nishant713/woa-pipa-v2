@@ -1,4 +1,4 @@
-# Claude: QUICK cycle - rebuild our drivers and let WinDbg push the new .sys files at load time (.kdfiles).
+﻿# Claude: QUICK cycle - rebuild our drivers and let WinDbg push the new .sys files at load time (.kdfiles).
 # No Mass Storage, no phase10. Only for drivers that are ALREADY installed (same INF). New drivers / INF changes
 # still need the full 1.RUN_QPEP_CYCLE.bat. KD replaces the file on the tablet's disk, so it sticks after boot.
 param([switch]$BootOnly, [string]$Image = 'Mu-pipa-pcie-release-v2.img')
@@ -58,7 +58,15 @@ $sysdir = (Resolve-Path (Join-Path $qpep 'out8250')).Path
 Start-Process windbgx -ArgumentList @('-k', 'net:port=50000,key=1.2.3.4', '-y', "`"srv*;$pdbdir`"", '-i', "`"$sysdir`"", '-logo', "`"$wlog`"", '-c', "`"`$`$<$initf`"")   # dot-commands eat the rest of the line, so run them from a script file
 Start-Sleep 3
 $out = cmd /c "`"$fb`" boot `"$img`" 2>&1"; $out | Write-Host
-if (($out -join "`n") -notmatch 'Booting\s+OKAY') { Stop-Cycle 'fastboot boot failed - run it again (or use the full cycle)' }
+# fastboot boot fails every 5-6 attempts: then 'fastboot set_active a' and try again (up to 3 more times)
+for ($try = 1; $try -le 3 -and (($out -join "`n") -notmatch 'Booting\s+OKAY'); $try++) {
+  Write-Host "fastboot boot failed - fastboot set_active a, then retry $try of 3" -ForegroundColor Yellow
+  cmd /c "`"$fb`" set_active a 2>&1" | Write-Host
+  Start-Sleep 2
+  while (-not ((& $fb devices 2>&1) -match 'fastboot')) { Start-Sleep 2 }
+  $out = cmd /c "`"$fb`" boot `"$img`" 2>&1"; $out | Write-Host
+}
+if (($out -join "`n") -notmatch 'Booting\s+OKAY') { Stop-Cycle 'fastboot boot failed 4 times (set_active a in between) - check the tablet is in fastboot' }
 Write-Host "`nDONE. WinDbg sends the new drivers as they load (look for 'KD: Accessing' lines). Log: $wlog" -ForegroundColor Green
 Stop-Transcript | Out-Null
 Read-Host 'Enter to close'

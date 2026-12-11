@@ -1,3 +1,18 @@
+## 2026-12-11 18:00: smooth GPU desktop (CPU + DDR clocks), all screen orientations work
+
+**Performance:** the desktop on the Adreno is now smooth: busy frames 46–59 fps with almost no frames over 50 ms
+(morning: 7–10 fps). The cause was clocks, not the GPU: nothing on Windows/pipa scales CPU frequency or votes memory
+bandwidth, so the gold/prime cores sat at their minimum (710/845 MHz) and DDR at a low level. The GPU bring-up
+service now sets the CPU clusters and L3 through the SM8250 EPSS registers and votes DDR/LLCC bandwidth through the
+GMU (BCM data from cmd-db). Fixed high levels for now (no idle scaling or thermal throttling yet). Details in
+[`GPU_ELISH_PORT.md`](GPU_ELISH_PORT.md).
+
+**Rotation:** portrait, portrait-flipped, landscape and landscape-flipped all work: Windows pins ROTATE90 with the
+native portrait source mode and DWM pre-rotates; the KMD now offers exactly that. GPU display is permanent across boots.
+
+**Scripts:** `kd_quick.ps1` retries a failed `fastboot boot` with `fastboot set_active a` in between; the cycle
+script's display menu is now Enter = permanent, T = one boot, O = off.
+
 ## 2026-12-11 01:15: desktop on the Adreno with the elish-based stack; Wi-Fi works again; rotation in progress
 
 **GPU:** the desktop now runs on the Adreno 650 through a port of the WOA-AT-ELISH stack (separate bring-up service,
