@@ -1,0 +1,54 @@
+;
+; pipacam.inf - Camera bring-up / probe driver for Xiaomi Pad 6 (pipa, SM8250)
+;
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = pipacam.cat
+DriverVer   = 12/13/2026,1.0.0.1
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Disk%,,,""
+
+[SourceDisksFiles]
+pipacam.sys = 1,,
+
+[Manufacturer]
+%Mfg% = Std,NTARM64.10.0...16299
+
+[Std.NTARM64.10.0...16299]
+%Desc% = Cam_Inst, ROOT\PIPACAM
+%Desc% = Cam_Inst, ACPI\PIPA_CAM
+
+[Cam_Inst.NT]
+CopyFiles = Cam_Files
+
+[Cam_Files]
+pipacam.sys
+
+[Cam_Inst.NT.Services]
+AddService = pipacam, 0x00000002, Cam_Svc
+
+[Cam_Svc]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 0
+ServiceBinary = %13%\pipacam.sys
+
+[Cam_Inst.NT.Wdf]
+KmdfService = pipacam, Cam_Wdf
+
+[Cam_Wdf]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+Mfg  = "woa-pipa"
+Disk = "pipacam install disk"
+Desc = "Xiaomi Pad 6 Camera Bring-Up Probe"

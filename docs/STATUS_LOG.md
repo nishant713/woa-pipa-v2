@@ -1,3 +1,42 @@
+## 2026-12-14 22:30: FRONT CAMERA WORKS in Windows apps; root cause of Chromium's GPU crash found
+
+**Camera** (details: [`CAMERA.md`](CAMERA.md)): the front camera (hi846) streams in Windows.
+- Live view and photos come from our own viewer, with auto exposure and white balance.
+- A Windows 11 virtual camera, **"pipa front camera"**, works in the browser and in any Media Foundation app that goes
+  through the Frame Server.
+- Getting the Frame Server to stream took an `IMFActivate` front object, a sensor profile, and above all using the
+  Frame Server's sample allocator (`UsesProvidedAllocator`).
+- The Camera app and the Settings preview still fail (0x887A0004): they need D3D11 video support from our GPU UMD.
+
+**Apps on the GPU** (details: [`GPU_ELISH_PORT.md`](GPU_ELISH_PORT.md)): Edge/Electron abort because Skia sees RGBA8 as
+not renderable.
+- Cause: our D3D11 UMD reported 0 MSAA quality levels, so ANGLE reports no sample counts and Skia leaves the format's
+  sample list empty.
+- Fix built (MSAA quality levels + resolve), to be tested.
+- Shared textures (KMT/NT handles) don't work yet either.
+
+## 2026-12-13 21:45: first front-camera frame; camera bring-up by Gemini + Claude
+
+- Gemini (Antigravity) wrote the first camera bring-up:
+  - hi846 detected over CCI1 (chip ID 0x0846);
+  - a TPG capture path CSID2 → VFE-lite0 → RAM that worked;
+  - hi846 register tables.
+- No sensor frames arrived until Claude moved the PHY from CSIPHY3 to **CSIPHY4** (stock dtbo `csiphy-sd-index = 4`).
+  The first frame was 1632x1224 RAW10 GBRG, dark at 1x gain.
+- In the same sessions Gemini worked on brightness control (a `\\.\Ktz8866` control device) and speaker levels (all
+  57 profile registers, per-amp mute flags). That code is on the PC and not in this repository yet.
+
+## 2026-12-11 → 12-13: speakers work in Windows
+
+All four speakers play through an ADSP/TDM driver based on lgs3137's elish audio driver
+(details: [`AUDIO.md`](AUDIO.md), source in [`drivers/pipa-audio`](../drivers/pipa-audio)).
+- Open: right-pair crackle above ~68 %, overall level.
+- The periodic silent SoC reset (~6 min after boot) was traced to a raw RPMh TCS0 write colliding with the PEP;
+  `flag_norails` avoids it.
+- 120 Hz is enabled (the panel already scans at 119.8 Hz; KMD `ELISH_HZ=120`).
+- Bluetooth range (mouse only works within about 10 cm, fine in Linux) is parked. Link quality reports 255 and the
+  L16A rail and NVM settings did not help. `pipapwr` gained link-quality/RSSI probes and PMIC power-on-reason logging.
+
 ## 2026-12-11 18:00: smooth GPU desktop (CPU + DDR clocks), all screen orientations work
 
 **Performance:** the desktop on the Adreno is now smooth: busy frames 46–59 fps with almost no frames over 50 ms

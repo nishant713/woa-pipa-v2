@@ -69,6 +69,37 @@ All four orientations work. What it took:
 - The UMD must not rotate DWM's frame again (DWM already pre-rotates); option `ELISH_ROT_NO180=1`.
 - The GPU display is now permanent across boots (the test scripts used to arm it for one boot only).
 
+## Apps on the GPU (13–14 Dec)
+DWM draws on the Adreno. Every other process draws on the CPU with WARP and DWM composites it on the GPU. The UMD only
+lets in processes listed in `elishrgpu\Parameters\UmdAllow` (now `dwm.exe;dxgiadaptercache.exe;msedge.exe;chrome.exe;firefox.exe`).
+Getting Chromium (Edge, Electron) onto the GPU:
+- Edge's GPU process opens the adapter, creates a device and a few resources, then aborts on purpose at
+  `skia_output_surface_impl.cc` (`LOG_IF(FATAL, !characterization.isValid())`, a `brk` in msedge.dll). It crashes 3x,
+  then falls back to software. In WinDbg each crash is a user-mode break; `sxn bpe` in `kd_extra.txt` stops them from
+  halting the debugger.
+- **Probes** (in [`tools/gpu_probe`](../tools/gpu_probe)):
+  - `d3d11caps`: feature level 11.1, full format caps, render-target textures fine.
+  - Electron v45 (same Chromium stack) with a test app: ANGLE comes up as
+    `ANGLE (NULL, Qualcomm Adreno 650 ..., Direct3D11 vs_5_0 ps_5_0)`, OpenGL ES 3.0 with 115 extensions, and then the
+    same fatal error with `backend_format.isValid()=0` for RGBA8.
+  - Edge 159 links ANGLE statically, so a stand-alone ANGLE test is not possible with Edge's files.
+- **Root cause (found 14 Dec):** the d3d10umd `CheckMultisampleQualityLevels` returned 0 quality levels for every
+  sample count ("XXX: Disable MSAA"), so ANGLE reported `GL_NUM_SAMPLE_COUNTS = 0` for GL_RGBA8. Skia's
+  `GrGLCaps::setupSampleCounts` only adds sample count 1 when that query returns a non-zero count. The list stayed empty,
+  so RGBA8 was "not renderable", and Chromium could not make its root surface (`maxMsaaSamples = 0` in Electron's GPU
+  info).
+  - Fix (UMD, local): report 1 quality level for 1x and for 2/4/8x where zink/turnip support them, the MSAA
+    format-support bits, and an implemented `ResourceResolveSubresource` (gallium blit).
+  - `ELISH_MSAA=0` turns it off. Test pending.
+- **Shared textures** (`MISC_SHARED`, `KEYEDMUTEX`, `NTHANDLE`) all fail with E_OUTOFMEMORY ("share: no KMT handle"):
+  zink has no `WINSYS_HANDLE_TYPE_SHARED` export and turnip-WDDM never creates shareable allocations. Needed for
+  cross-process surfaces (DirectComposition, video); next after MSAA.
+- **No D3D11 video DDI and no NV12:** the Windows Camera app and the Settings camera preview create a video-capable
+  device on the default adapter (ours), get `DXGI_ERROR_UNSUPPORTED` (refused, or no video support) and do not fall
+  back to WARP.
+- Our adapter reports vendor/device 0x0000 (root-enumerated `ROOT\ELISHGPU`), so Chromium shows `VENDOR=0x0000`, ANGLE
+  shows `NULL`. Not the cause of the crash, but a Qualcomm hardware ID would let Chromium apply its Adreno workarounds.
+
 ## Open
 - **Quick Settings icons small/missing** (only on the GPU path; fine on Basic Display). DWM creates hull and domain
   shaders at that moment; the UMD's tessellation (and compute) shader translators are still stubs, so those draws
@@ -76,3 +107,5 @@ All four orientations work. What it took:
 - Touch controller watchdog resets (TDDI) and recovery that never verifies; parked.
 - GPU bring-up still ~40 s after boot (lgs3137 does it in the KMD in <100 ms).
 - CPU/DDR at fixed high levels: add a simple load-based governor and a thermal check.
+- Apps on the GPU: MSAA fix to verify, then shared textures (KMT/NT handles), NV12 and the D3D11 video DDI, and a
+  wider UmdAllow list.

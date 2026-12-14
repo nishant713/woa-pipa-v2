@@ -212,6 +212,11 @@ static VOID SpmiProbe(VOID)
         { 2, 0x4009, 2, "fg msoc" }, { 2, 0x41A0, 2, "fg vbat" }, { 2, 0x41A2, 2, "fg ibat" },
         { 2, 0x4288, 2, "fg temp" }, { 2, 0x1006, 1, "chg status1" }, { 2, 0x110B, 1, "chg powerpath" },
         { 2, 0x1104, 1, "dcdc/otg sts" }, { 2, 0x1506, 1, "typec misc" }, { 0, 0x0104, 1, "pm8150 rev" },
+        /* 12 Dec: why did the last reset happen?  PMIC5 PON (pm8150 PON_PBS 0x0800): pon reason 1/2,
+         * warm reset reason 1/2, poff reason 1/2, fault reason 1/2, s3 reset reason */
+        { 0, 0x08C0, 2, "pon reason" }, { 0, 0x08C2, 2, "warm rst reason" }, { 0, 0x08C5, 2, "poff reason" },
+        { 0, 0x08C8, 2, "fault reason" }, { 0, 0x08CA, 1, "s3 rst reason" }, { 0, 0x0808, 2, "pon gen1 8" },
+        { 0, 0x080A, 2, "warm gen1 A" }, { 0, 0x080C, 2, "poff gen1 C" },
     };
     UCHAR b[4]; ULONG i; NTSTATUS st;
     if (!g_spmiCore) g_spmiCore = MapPhys(SPMI_CORE, SPMI_CORE_SZ);
@@ -425,7 +430,7 @@ static NTSTATUS LoadBtFile(PCWSTR path, UCHAR **buf, ULONG *len)
     return st;
 }
 
-/* NVM tweak: keep the controller at 115200 and do NOT enable in-band sleep (we have no IBS handling) */
+/* NVM tweak (11 Dec, BT range test): exactly what Linux btqca does - baud code, IBS bit 0x80 in the HCI tag, deep sleep on */
 static VOID NvmFixup(UCHAR *d, ULONG size)
 {
     ULONG tl, length, type, idx; UCHAR *data;
@@ -438,8 +443,8 @@ static VOID NvmFixup(UCHAR *d, ULONG size)
         USHORT tag = data[idx] | (data[idx + 1] << 8), tlen = data[idx + 2] | (data[idx + 3] << 8);
         UCHAR *v = data + idx + 12;
         if (idx + 12 + tlen > length) break;
-        if (tag == 17 && tlen >= 3) { LOG("bt: nvm HCI tag %02X %02X %02X -> baud code %02X", v[0], v[1], v[2], g_nvmBaud); v[1] = g_nvmBaud; }
-        if (tag == 27 && tlen >= 1) { LOG("bt: nvm deep-sleep tag %02X -> off", v[0]); v[0] &= 0xFE; }
+        if (tag == 17 && tlen >= 3) { LOG("bt: nvm HCI tag %02X %02X %02X -> baud code %02X, IBS bit on (as Linux btqca)", v[0], v[1], v[2], g_nvmBaud); v[0] |= 0x80; v[1] = g_nvmBaud; }
+        if (tag == 27 && tlen >= 1) { LOG("bt: nvm deep-sleep tag %02X -> on (as Linux btqca)", v[0]); v[0] |= 0x01; }
         if (tag == 2 && tlen == 6) LOG("bt: nvm bd_addr %02X:%02X:%02X:%02X:%02X:%02X", v[5], v[4], v[3], v[2], v[1], v[0]);
         idx += 12 + tlen;
     }
@@ -627,7 +632,7 @@ typedef struct _FDO_CTX {
     PUCHAR se;                      /* QUP0 SE6, set once the controller is ready (ISR data path) */
     PUCHAR seMask;                  /* QUP0 SE6 mapped at D0 entry, used to mask a stray interrupt */
     WDFINTERRUPT irq;
-    BOOLEAN started, ready, childAdded, battAdded;
+    BOOLEAN started, ready, childAdded, battAdded, audioAdded;
     UCHAR bdaddr[6];
     /* RX ring (ISR producer, DPC consumer; synchronized with the interrupt lock) */
     UCHAR ring[RING_SIZE]; ULONG rhead, rtail, rdrop;
@@ -644,6 +649,9 @@ typedef struct _FDO_CTX {
     KEVENT wakeAck; WDFWORKITEM ackWork;
     WDFSPINLOCK parseLock;
     WDFTIMER poll;
+    /* 11 Dec: link probe (signal strength / tx power of the connected device, every 2 s) */
+    volatile USHORT linkHandle; volatile BOOLEAN linkLe; volatile LONG probePending;
+    ULONG probeCount, probeAcl;
 } FDO_CTX, *PFDO_CTX;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FDO_CTX, FdoCtx)
 
@@ -737,6 +745,80 @@ static VOID Deliver(PFDO_CTX c, UCHAR type, const UCHAR *data, ULONG len)
     if (p) ExFreePool(p);
 }
 
+/* 11 Dec link probe: note the connection handle from the controller's events and swallow the
+ * Command Complete events of our own Read_RSSI (0x1405) / Read_Transmit_Power_Level (0x0C2D) /
+ * LE Read PHY (0x2030) probes, so the Windows stack never sees them.  ev = event code, len, params */
+/* 11 Dec: absolute RSSI of nearby devices from scan results (inquiry / LE advertising reports),
+ * for comparing the radio with Linux.  Each address is logged at most every 3 s. */
+static struct { UCHAR a[6]; ULONG64 t; } g_scanSeen[24];
+static VOID ScanLog(const UCHAR *addr, int rssi, PCSTR kind)
+{
+    ULONG i, free = 0xFF, oldest = 0; ULONG64 now = KeQueryInterruptTime();
+    for (i = 0; i < RTL_NUMBER_OF(g_scanSeen); i++) {
+        if (RtlCompareMemory(g_scanSeen[i].a, addr, 6) == 6) {
+            if (now - g_scanSeen[i].t < 30000000ull) return;
+            free = i; break;
+        }
+        if (g_scanSeen[i].t < g_scanSeen[oldest].t) oldest = i;
+    }
+    if (free == 0xFF) free = oldest;
+    RtlCopyMemory(g_scanSeen[free].a, addr, 6); g_scanSeen[free].t = now;
+    LOG("bt: scan %s %02X:%02X:%02X:%02X:%02X:%02X rssi %d dBm", kind, addr[5], addr[4], addr[3], addr[2], addr[1], addr[0], rssi);
+}
+
+static BOOLEAN LinkWatch(PFDO_CTX c, const UCHAR *e, ULONG n)
+{
+    if (n < 2) return FALSE;
+    if ((e[0] == 0x22 || e[0] == 0x2F) && n >= 17) {               /* Inquiry Result with RSSI / Extended Inquiry Result */
+        ScanLog(e + 3, (int)(signed char)e[16], "inquiry");
+        return FALSE;
+    }
+    if (e[0] == 0x3E && n >= 14 && e[2] == 0x02) {                 /* LE Advertising Report (first report) */
+        ULONG dl = e[12];
+        if (13 + dl < n) ScanLog(e + 6, (int)(signed char)e[13 + dl], "le");
+        return FALSE;
+    }
+    if (e[0] == 0x3E && n >= 18 && e[2] == 0x0D) {                 /* LE Extended Advertising Report (first report) */
+        ScanLog(e + 7, (int)(signed char)e[17], "le-ext");
+        return FALSE;
+    }
+    if (e[0] == 0x03 && n >= 5 && e[2] == 0) {                     /* Connection Complete (BR/EDR) */
+        c->linkHandle = (USHORT)((e[3] | (e[4] << 8)) & 0x0FFF); c->linkLe = FALSE;
+        LOG("bt: link up (BR/EDR) handle %03X", c->linkHandle);
+    } else if (e[0] == 0x3E && n >= 6 && (e[2] == 0x01 || e[2] == 0x0A) && e[3] == 0) {   /* LE (Enhanced) Connection Complete */
+        c->linkHandle = (USHORT)((e[4] | (e[5] << 8)) & 0x0FFF); c->linkLe = TRUE;
+        LOG("bt: link up (LE) handle %03X", c->linkHandle);
+    } else if (e[0] == 0x05 && n >= 6) {                           /* Disconnection Complete */
+        USHORT h = (USHORT)((e[3] | (e[4] << 8)) & 0x0FFF);
+        LOG("bt: link down handle %03X reason %02X", h, e[5]);
+        if (h == c->linkHandle) c->linkHandle = 0xFFFF;
+    } else if (e[0] == 0x0E && n >= 6 && c->probePending) {        /* Command Complete */
+        USHORT op = (USHORT)(e[3] | (e[4] << 8));
+        if (op == 0x1405 && n >= 9) {          /* status, handle(2), rssi (signed dBm) */
+            LOG("bt: probe rssi st=%02X %d dBm (handle %03X, %s)", e[5], (int)(signed char)e[8], (e[6] | (e[7] << 8)) & 0xFFF, c->linkLe ? "LE" : "BR/EDR");
+            InterlockedDecrement(&c->probePending); return TRUE;
+        }
+        if (op == 0x0C2D && n >= 9) {          /* status, handle(2), tx power level (signed dBm) */
+            LOG("bt: probe tx power st=%02X %d dBm", e[5], (int)(signed char)e[8]);
+            InterlockedDecrement(&c->probePending); return TRUE;
+        }
+        if (op == 0x1401 && n >= 10) {         /* status, handle(2), failed contact counter(2): our packets the mouse never acked */
+            LOG("bt: probe failed contacts st=%02X %u", e[5], e[8] | (e[9] << 8));
+            InterlockedDecrement(&c->probePending); return TRUE;
+        }
+        if (op == 0x1403 && n >= 9) {          /* status, handle(2), link quality 0..255 */
+            LOG("bt: probe link quality st=%02X %u, acl in last 2 s %lu", e[5], e[8], c->cntAcl - c->probeAcl);
+            c->probeAcl = c->cntAcl;
+            InterlockedDecrement(&c->probePending); return TRUE;
+        }
+        if (op == 0x2030 && n >= 10) {         /* status, handle(2), tx phy, rx phy */
+            LOG("bt: probe LE phy st=%02X tx %u rx %u", e[5], e[8], e[9]);
+            InterlockedDecrement(&c->probePending); return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static VOID ParseByte(PFDO_CTX c, UCHAR b)
 {
     if (c->pkn == 0) {
@@ -763,6 +845,7 @@ static VOID ParseByte(PFDO_CTX c, UCHAR b)
         if (c->pkneed > sizeof(c->pk)) { c->pkn = 0; return; }   /* garbage - resync */
         if (pl) return;
     }
+    if (c->pktype == 0x04 && LinkWatch(c, c->pk + 1, c->pkn - 1)) { c->pkn = 0; return; }   /* our probe's answer */
     if (c->pktype == 0x03) c->cntSco++;                /* SCO over HCI is not supported: drop, but stay in sync */
     else Deliver(c, c->pktype == 0x04 ? (UCHAR)HciPacketEvent : (UCHAR)HciPacketAclData, c->pk + 1, c->pkn - 1);
     c->pkn = 0;
@@ -989,6 +1072,45 @@ static VOID GetBdAddr(PFDO_CTX c)
     c->bdaddr[3] = (UCHAR)(lo >> 24); c->bdaddr[4] = (UCHAR)hi; c->bdaddr[5] = (UCHAR)(hi >> 8);
 }
 
+
+/* send one HCI command from the driver (same wake handshake as WriteHci); PASSIVE_LEVEL */
+static VOID ProbeCmd(PFDO_CTX c, USHORT op, const UCHAR *par, UCHAR plen)
+{
+    UCHAR b[8]; ULONG tries; LARGE_INTEGER to; to.QuadPart = -10000LL * 20;
+    b[0] = 1; b[1] = (UCHAR)op; b[2] = (UCHAR)(op >> 8); b[3] = plen; RtlCopyMemory(b + 4, par, plen);
+    if (!c->ibsAwake) {
+        static const UCHAR wake = 0xFD;
+        for (tries = 0; tries < 10 && !c->ibsAwake; tries++) {
+            KeClearEvent(&c->wakeAck);
+            WdfSpinLockAcquire(c->txLock); UartTx(c->se, &wake, 1); WdfSpinLockRelease(c->txLock);
+            KeWaitForSingleObject(&c->wakeAck, Executive, KernelMode, FALSE, &to);
+        }
+        c->ibsAwake = TRUE;
+    }
+    InterlockedIncrement(&c->probePending);
+    WdfSpinLockAcquire(c->txLock); UartTx(c->se, b, 4u + plen); WdfSpinLockRelease(c->txLock);
+}
+
+static VOID LinkProbeLoop(PFDO_CTX c)
+{
+    LARGE_INTEGER d; d.QuadPart = -10000LL * 2000;
+    for (;;) {
+        USHORT h;
+        KeDelayExecutionThread(KernelMode, FALSE, &d);
+        h = c->linkHandle;
+        if (!c->ready || h == 0xFFFF) continue;
+        if (c->probePending > 6) { c->probePending = 0; LOG("bt: probe answers missing - reset"); }
+        {
+            UCHAR p[3]; p[0] = (UCHAR)h; p[1] = (UCHAR)(h >> 8); p[2] = 0;
+            ProbeCmd(c, 0x1405, p, 2);
+            ProbeCmd(c, 0x0C2D, p, 3);                       /* type 0 = current */
+            if (c->linkLe) ProbeCmd(c, 0x2030, p, 2);
+            else { ProbeCmd(c, 0x1401, p, 2); ProbeCmd(c, 0x1403, p, 2); }
+            c->probeCount++;
+        }
+    }
+}
+
 static KSTART_ROUTINE BtThread;
 static VOID BtThread(PVOID ctx)
 {
@@ -1004,6 +1126,7 @@ static VOID BtThread(PVOID ctx)
     if (se) {
         /* switch RX to interrupt mode */
         W(SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFF); W(SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
+        c->linkHandle = 0xFFFF;       /* 11 Dec link probe: no link yet */
         c->se = se;
         W(SE_GENI_S_IRQ_EN, RXBITS);
         W(SE_GENI_M_IRQ_EN, RXBITS);
@@ -1013,6 +1136,7 @@ static VOID BtThread(PVOID ctx)
         st = AddChild(c);
         c->childAdded = NT_SUCCESS(st);
         LOG("bt: HCI transport up, child PDO st=%08X (stray irqs before ready: %lu)", st, c->rdrop);
+        LinkProbeLoop(c);             /* 11 Dec: never returns */
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -1137,6 +1261,11 @@ NTSTATUS PwrD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
         NTSTATUS bst = AddSimpleChild(c, L"PIPA\\PM8150B_BATT", L"01", L"pipa Battery");
         c->battAdded = NT_SUCCESS(bst);
         LOG("battery child PDO st=%08X (kdquick)", bst);
+    }
+    if (!c->audioAdded) {   /* 11 Dec: pipa audio (ADSP + 4x AW88261) runs on its own child PDO */
+        NTSTATUS ast = AddSimpleChild(c, L"PIPA\\PIPAAUDIO", L"01", L"pipa Audio");
+        c->audioAdded = NT_SUCCESS(ast);
+        LOG("audio child PDO st=%08X", ast);
     }
     {   /* uart6's interrupt gets connected right after this callback: clock SE6 and mask it first */
         PUCHAR g = MapPhys(GCC_VOTE_PAGE, 0x1000), se;
