@@ -1,0 +1,397 @@
+From 43091d23033c62a33702261077f16d830f648520 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 20:58:10 +0530
+Subject: [PATCH] disp: pipa GPU screen copy (2D blit to firmware FB) instead
+ of CPU copy (1.0.0.108)
+
+---
+ kmd/src/adreno740.h |   2 +
+ kmd/src/disp.c      |  83 ++++++++++++++++-
+ kmd/src/hw.c        | 218 ++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 299 insertions(+), 4 deletions(-)
+
+diff --git a/kmd/src/adreno740.h b/kmd/src/adreno740.h
+index 15c73e4..772c3a4 100644
+--- a/kmd/src/adreno740.h
++++ b/kmd/src/adreno740.h
+@@ -294,6 +294,8 @@ ULONG     HwRecoveryEpoch(VOID);
+ ULONG     HwMaxRingSubmittedFence(VOID);
+ BOOLEAN   HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout);
+ BOOLEAN   HwWaitFence(ULONG Fence, ULONG TimeoutMs);
++BOOLEAN   HwScanCopy(const UCHAR *SrcVa, ULONG SrcPitch, BOOLEAN SrcCoherent, ULONGLONG DstPa, ULONG DstPitch,
++                     SIZE_T DstBytes, ULONG Width, ULONG Height, BOOLEAN SwapRB, PBOOLEAN Failed);
+ NTSTATUS  HwSubmit(const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence);
+ NTSTATUS  HwSubmitPrio(ULONG Prio, const ULONGLONG *IbIova, const ULONG *IbDwords, ULONG Count, PULONG Fence);
+ /* Sampled per-call durations in 100 ns units. */
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index 32d09d2..f9d5ac6 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -55,7 +55,40 @@ ULONG DispGetPanelStretchFill(VOID)
+     return (ULONG)InterlockedCompareExchange(&g_PanelStretchFill, 0, 0);
+ }
+ 
++static BOOLEAN   g_GpuScanCopy = TRUE;      /* Parameters\GpuScanCopy = 0 turns it off */
++static ULONG     g_GpuCopyCount;
++static ULONGLONG g_GpuCopyUsSum;
++
++static VOID DispLoadGpuScanCopyReg(VOID)
++{
++    UNICODE_STRING keyPath, valName;
++    OBJECT_ATTRIBUTES oa;
++    HANDLE hKey = NULL;
++    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
++    ULONG retLen = 0u;
++
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
++    RtlInitUnicodeString(&keyPath, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\Adreno740\\Parameters");
++    InitializeObjectAttributes(&oa, &keyPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
++    if (!NT_SUCCESS(ZwOpenKey(&hKey, KEY_READ, &oa)) || hKey == NULL) return;
++    RtlInitUnicodeString(&valName, L"GpuScanCopy");
++    if (NT_SUCCESS(ZwQueryValueKey(hKey, &valName, KeyValuePartialInformation, buf, sizeof(buf), &retLen))) {
++        KEY_VALUE_PARTIAL_INFORMATION *kv = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
++        if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG)) {
++            g_GpuScanCopy = (BOOLEAN)(*(ULONG *)kv->Data != 0u);
++        }
++    }
++    ZwClose(hKey);
++}
++
++static VOID DispLoadPanelStretchRegOnly(VOID);
+ static VOID DispLoadPanelStretchReg(VOID)
++{
++    DispLoadGpuScanCopyReg();
++    DispLoadPanelStretchRegOnly();
++}
++
++static VOID DispLoadPanelStretchRegOnly(VOID)
+ {
+     UNICODE_STRING keyPath, valName;
+     OBJECT_ATTRIBUTES oa;
+@@ -4830,7 +4863,7 @@ static PEX_TIMER g_PipaSyncTimer;
+ static volatile UCHAR *g_PipaIntf1;              /* SM8250 MDSS INTF_1 (DSI0), 0x0AE6B800 */
+ static BOOLEAN   g_PipaSyncBroken;
+ 
+-static VOID DispPipaWaitScanStart(VOID)
++static VOID DispPipaWaitScanStart(BOOLEAN Ahead)
+ {
+     static ULONG logged;
+     ULONG prev, cur, maxLine = 0u, i;
+@@ -4864,7 +4897,12 @@ static VOID DispPipaWaitScanStart(VOID)
+         if (cur < prev) wrapped = TRUE;
+         if (cur > maxLine) maxLine = cur;
+         prev = cur;
+-        if (wrapped && cur >= 60u) {
++        /* GPU copy outruns the beam: start while the beam finishes the old frame, so the
++         * copy stays ahead of it in the next one. */
++        if (Ahead && cur >= 2200u && cur <= 2750u) {
++            return;
++        }
++        if (!Ahead && wrapped && cur >= 60u) {
+             if (logged < 4u) { logged++; LogPrint("pipa: copy synced to scanout, line=%u max=%u waits=%u\n", cur, maxLine, i + 1u); }
+             return;
+         }
+@@ -4872,6 +4910,9 @@ static VOID DispPipaWaitScanStart(VOID)
+             return;
+         }
+     }
++    if (Ahead && maxLine != 0u) {
++        return;                                     /* missed the window: copy anyway */
++    }
+     g_PipaSyncBroken = TRUE;                        /* counter not moving: never stall every frame */
+     LogPrint("pipa: scanout line counter unusable (line=%u), copy sync off\n", prev);
+ }
+@@ -6542,11 +6583,45 @@ static ULONG DispPanelScanoutLocked(VOID)
+                         g_ShadowDirty = canStage ? TRUE : FALSE;
+ #if PIPA_PORT
+                         if (!writeToStage && swRot == 0u) {
+-                            DispPipaWaitScanStart();
++                            DispPipaWaitScanStart(g_GpuScanCopy && !g_LutActive);
+                         }
+ #endif
+                         t0 = KeQueryPerformanceCounter(&freq);
+-                        if (swRot != 0u) {
++                        BOOLEAN gpuDone = FALSE;
++                        if (PIPA_PORT && g_GpuScanCopy && !writeToStage && swRot == 0u && !g_LutActive &&
++                            g_LastDirectPa == 0ULL && g_Sm8250LastPa == 0ULL &&
++                            copyW == fbW && copyH == fbH) {
++                            BOOLEAN failed = FALSE;
++                            BOOLEAN coherent = (BOOLEAN)(al->Bo == NULL || !BoIsWc(al->Bo));
++                            gpuDone = HwScanCopy(src, srcPitch, coherent,
++                                                 (ULONGLONG)g_PostInfo.PhysicAddress.QuadPart, g_PostInfo.Pitch,
++                                                 g_FbBytes, copyW, copyH, isRgba, &failed);
++                            if (failed) {
++                                g_GpuScanCopy = FALSE;      /* stays off until the next boot */
++                                LogPrint("disp: GPU screen copy disabled, using CPU copy\n");
++                            }
++                            if (gpuDone) {
++                                dirtyRows = copyH;
++                                g_GpuCopyCount++;
++                                LARGE_INTEGER tg = KeQueryPerformanceCounter(NULL);
++                                if (freq.QuadPart > 0) {
++                                    g_GpuCopyUsSum += (ULONG)(((tg.QuadPart - t0.QuadPart) * 1000000LL) / freq.QuadPart);
++                                }
++                                if (g_GpuCopyCount == 1u || (g_GpuCopyCount % 300u) == 0u) {
++                                    LogPrint("disp: GPU screen copy #%u avg=%u us\n", g_GpuCopyCount,
++                                             (ULONG)(g_GpuCopyUsSum / g_GpuCopyCount));
++                                }
++                            }
++                        }
++#if PIPA_PORT
++                        if (!gpuDone && g_GpuScanCopy && !g_LutActive && !writeToStage && swRot == 0u) {
++                            DispPipaWaitScanStart(FALSE);   /* CPU fallback needs the other sync point */
++                        }
++#endif
++                        if (gpuDone) {
++                            /* frame already in the framebuffer */
++                            g_ShadowDirty = TRUE;       /* shadow no longer matches the panel */
++                        } else if (swRot != 0u) {
+                             dirtyRows = a740_rot_blit_32x32_ex(
+                                 swRot, src, copyW, copyH, srcPitch,
+                                 (uint8_t *)g_FbVa, g_ShadowVa, fbW, fbH, g_PostInfo.Pitch,
+diff --git a/kmd/src/hw.c b/kmd/src/hw.c
+index 3a2dafa..fe76bf5 100644
+--- a/kmd/src/hw.c
++++ b/kmd/src/hw.c
+@@ -2702,6 +2702,7 @@ static BOOLEAN HwStopSyncNoopCb(PVOID Context)
+     return TRUE;
+ }
+ 
++static VOID ScanCopyForget(VOID);
+ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
+ {
+     BOOLEAN safeFreeCb0 = TRUE, safeFreeGmu = TRUE;
+@@ -2765,6 +2766,7 @@ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
+         KernTtbr1FreeLocked();
+         if (!PreserveUserAs && g_DefaultAs != NULL) {
+             A740_AS *def = g_DefaultAs;
++            ScanCopyForget();
+             g_DefaultAs = NULL;
+             HwAsRelease(def);
+         }
+@@ -6567,6 +6569,222 @@ VOID TgFreeContiguousPages(PMDL Mdl, PVOID KernelVa, SIZE_T Size, ULONGLONG Iova
+     TgFreeContiguousMdl(Mdl, KernelVa, Size);
+ }
+ 
++/* ---- pipa: GPU screen copy (DWM primary -> firmware framebuffer) ----------
++ * The CPU copy takes 9.5-12 ms per 1800x2880 frame, longer than a 120 Hz
++ * refresh. The 2D engine does it in a few ms. Linear to linear, 8888.
++ * Firmware pitch (7200) is not 64-byte aligned, so even and odd rows are
++ * written by separate blits with a doubled pitch; odd rows use a base rounded
++ * down to 64 bytes plus an x offset. Bands keep both row sets close together
++ * so the panel never sees a half-updated area. */
++#define SCANCOPY_SLOTS      4u
++#define SCANCOPY_MAX_BYTES  (32ULL * 1024ULL * 1024ULL)
++#define SCANCOPY_BAND       256u
++typedef struct {
++    ULONGLONG   Iova;       /* VA reservation, SCANCOPY_MAX_BYTES */
++    SIZE_T      Pages;      /* pages currently mapped, 0 = none */
++    PFN_NUMBER *Pfns;
++    ULONG       Stamp;
++    BOOLEAN     Coherent;
++} SCANCOPY_SLOT;
++static SCANCOPY_SLOT g_ScSlot[SCANCOPY_SLOTS];
++static PFN_NUMBER   *g_ScTmpPfns;
++static PMDL          g_ScIbMdl;
++static PVOID         g_ScIbKva;
++static ULONGLONG     g_ScIbIova;
++static ULONGLONG     g_ScDstIova;
++static ULONGLONG     g_ScDstPa;
++static SIZE_T        g_ScDstBytes;
++static ULONG         g_ScStamp;
++static ULONG         g_ScSeq;
++static KMUTEX        g_ScLock;
++static volatile LONG g_ScLockInit;
++
++static VOID ScanCopyForget(VOID)   /* default AS is being destroyed: page tables go with it */
++{
++    ULONG i;
++    if (InterlockedCompareExchange(&g_ScLockInit, 2, 2) != 2) return;
++    KeWaitForSingleObject(&g_ScLock, Executive, KernelMode, FALSE, NULL);
++    if (g_ScIbMdl != NULL) {
++        TgFreeContiguousMdl(g_ScIbMdl, g_ScIbKva, PAGE_SIZE);
++        g_ScIbMdl = NULL; g_ScIbKva = NULL; g_ScIbIova = 0ULL;
++    }
++    for (i = 0u; i < SCANCOPY_SLOTS; i++) {
++        g_ScSlot[i].Iova = 0ULL;
++        g_ScSlot[i].Pages = 0;
++    }
++    g_ScDstIova = 0ULL; g_ScDstPa = 0ULL; g_ScDstBytes = 0;
++    KeReleaseMutex(&g_ScLock, FALSE);
++}
++
++static ULONGLONG ScanCopyMapSrcLocked(const UCHAR *Va, SIZE_T Bytes, BOOLEAN Coherent)
++{
++    const UCHAR *base = (const UCHAR *)((ULONG_PTR)Va & ~((ULONG_PTR)PAGE_SIZE - 1u));
++    SIZE_T pages = ((SIZE_T)(Va - base) + Bytes + PAGE_SIZE - 1u) >> PAGE_SHIFT;
++    SIZE_T p;
++    ULONG i, victim = 0u;
++    SCANCOPY_SLOT *s;
++    ULONGLONG attr = Coherent ? K_ATTR_GPU_RO_WB : K_ATTR_GPU_RO;
++
++    if (pages == 0 || pages > (SCANCOPY_MAX_BYTES >> PAGE_SHIFT)) return 0ULL;
++    for (p = 0; p < pages; p++) {
++        PHYSICAL_ADDRESS pa = MmGetPhysicalAddress((PVOID)(base + (p << PAGE_SHIFT)));
++        if (pa.QuadPart == 0) return 0ULL;
++        g_ScTmpPfns[p] = (PFN_NUMBER)((ULONGLONG)pa.QuadPart >> PAGE_SHIFT);
++    }
++    for (i = 0u; i < SCANCOPY_SLOTS; i++) {
++        s = &g_ScSlot[i];
++        if (s->Pages == pages && s->Coherent == Coherent &&
++            RtlCompareMemory(s->Pfns, g_ScTmpPfns, pages * sizeof(PFN_NUMBER)) == pages * sizeof(PFN_NUMBER)) {
++            s->Stamp = ++g_ScStamp;
++            return s->Iova + (ULONGLONG)(Va - base);
++        }
++        if (g_ScSlot[i].Pages == 0 || (g_ScSlot[victim].Pages != 0 && g_ScSlot[i].Stamp < g_ScSlot[victim].Stamp)) {
++            victim = i;
++        }
++    }
++    s = &g_ScSlot[victim];
++    if (s->Iova == 0ULL) {
++        s->Iova = HwAsVaAlloc(g_DefaultAs, SCANCOPY_MAX_BYTES);
++        if (s->Iova == 0ULL) return 0ULL;
++    }
++    if (s->Pages != 0) {
++        HwAsUnmap(g_DefaultAs, s->Iova, s->Pages << PAGE_SHIFT);
++        s->Pages = 0;
++    }
++    KeWaitForSingleObject(&g_DefaultAs->Lock, Executive, KernelMode, FALSE, NULL);
++    if (!AsMapRangeLocked(g_DefaultAs, s->Iova, g_ScTmpPfns, 0ULL, pages, attr)) {
++        KeReleaseMutex(&g_DefaultAs->Lock, FALSE);
++        return 0ULL;
++    }
++    KeReleaseMutex(&g_DefaultAs->Lock, FALSE);
++    RtlCopyMemory(s->Pfns, g_ScTmpPfns, pages * sizeof(PFN_NUMBER));
++    s->Pages = pages;
++    s->Coherent = Coherent;
++    s->Stamp = ++g_ScStamp;
++    return s->Iova + (ULONGLONG)(Va - base);
++}
++
++static BOOLEAN ScanCopyInitLocked(ULONGLONG DstPa, SIZE_T DstBytes)
++{
++    ULONG i;
++    SIZE_T maxPages = (SIZE_T)(SCANCOPY_MAX_BYTES >> PAGE_SHIFT);
++    if (g_ScTmpPfns == NULL) {
++        g_ScTmpPfns = (PFN_NUMBER *)ExAllocatePool2(POOL_FLAG_NON_PAGED, maxPages * sizeof(PFN_NUMBER), A740_POOL_TAG);
++        if (g_ScTmpPfns == NULL) return FALSE;
++    }
++    for (i = 0u; i < SCANCOPY_SLOTS; i++) {
++        if (g_ScSlot[i].Pfns == NULL) {
++            g_ScSlot[i].Pfns = (PFN_NUMBER *)ExAllocatePool2(POOL_FLAG_NON_PAGED, maxPages * sizeof(PFN_NUMBER), A740_POOL_TAG);
++            if (g_ScSlot[i].Pfns == NULL) return FALSE;
++        }
++    }
++    if (g_ScIbMdl == NULL) {
++        g_ScIbMdl = TgAllocContiguousPages(PAGE_SIZE, 0u, &g_ScIbIova, &g_ScIbKva);
++        if (g_ScIbMdl == NULL) return FALSE;
++    }
++    if (g_ScDstIova == 0ULL || g_ScDstPa != DstPa || g_ScDstBytes != DstBytes) {
++        ULONGLONG va;
++        SIZE_T pages = (DstBytes + PAGE_SIZE - 1u) >> PAGE_SHIFT;
++        BOOLEAN ok;
++        if (g_ScDstIova != 0ULL || (DstPa & (PAGE_SIZE - 1u)) != 0u) return FALSE;
++        va = HwAsVaAlloc(g_DefaultAs, pages << PAGE_SHIFT);
++        if (va == 0ULL) return FALSE;
++        KeWaitForSingleObject(&g_DefaultAs->Lock, Executive, KernelMode, FALSE, NULL);
++        ok = AsMapRangeLocked(g_DefaultAs, va, NULL, DstPa, pages, K_ATTR_GPU_RW);
++        KeReleaseMutex(&g_DefaultAs->Lock, FALSE);
++        if (!ok) return FALSE;
++        g_ScDstIova = va; g_ScDstPa = DstPa; g_ScDstBytes = DstBytes;
++    }
++    return TRUE;
++}
++
++/* TRUE = the whole frame is in the framebuffer. FALSE = caller must CPU-copy.
++ * *Failed is set only when the GPU accepted the work and did not finish it. */
++BOOLEAN HwScanCopy(const UCHAR *SrcVa, ULONG SrcPitch, BOOLEAN SrcCoherent, ULONGLONG DstPa, ULONG DstPitch,
++                   SIZE_T DstBytes, ULONG Width, ULONG Height, BOOLEAN SwapRB, PBOOLEAN Failed)
++{
++    ULONGLONG src, flushIova, ibIova;
++    ULONG *ib;
++    ULONG n = 0u, y0, p, shift, dwords, fence = 0u;
++    const ULONG fmt = 48u;                               /* FMT6_8_8_8_8_UNORM */
++    const ULONG cntl = (fmt << 8) | (0xFu << 20);        /* R2D_UNORM8, all channels */
++
++    *Failed = FALSE;
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !g_HwReady || g_HwWedged || g_DefaultAs == NULL) return FALSE;
++    if (SrcVa == NULL || Width == 0u || Height == 0u || Width > 4096u || Height > 4096u ||
++        ((ULONG_PTR)SrcVa & 63u) != 0u || (SrcPitch & 63u) != 0u || (DstPitch & 31u) != 0u ||
++        SrcPitch < Width * 4u || DstPitch < Width * 4u || (SIZE_T)DstPitch * Height > DstBytes) return FALSE;
++    if (InterlockedCompareExchange(&g_ScLockInit, 1, 0) == 0) {
++        KeInitializeMutex(&g_ScLock, 0);
++        InterlockedExchange(&g_ScLockInit, 2);
++    }
++    if (InterlockedCompareExchange(&g_ScLockInit, 2, 2) != 2) return FALSE;
++
++    KeWaitForSingleObject(&g_ScLock, Executive, KernelMode, FALSE, NULL);
++    if (!ScanCopyInitLocked(DstPa, DstBytes) ||
++        (src = ScanCopyMapSrcLocked(SrcVa, (SIZE_T)SrcPitch * (Height - 1u) + (SIZE_T)Width * 4u, SrcCoherent)) == 0ULL) {
++        KeReleaseMutex(&g_ScLock, FALSE);
++        return FALSE;
++    }
++    ib = (ULONG *)g_ScIbKva;
++    ibIova = g_ScIbIova;
++    flushIova = g_ScIbIova + PAGE_SIZE - 64u;
++    shift = (DstPitch & 63u) / 4u;                       /* 7200 -> 8 pixels */
++
++    ib[n++] = Pm4Type7(0x65u, 1u); ib[n++] = 12u;        /* CP_SET_MARKER RM6_BLIT2DSCALE */
++    ib[n++] = Pm4Type7(0x43u, 3u); ib[n++] = 0x00040000u; ib[n++] = 0u; ib[n++] = 0u; /* draw states off */
++    ib[n++] = Pm4Type7(0x46u, 1u); ib[n++] = 25u;        /* PC_CCU_INVALIDATE_COLOR */
++    ib[n++] = Pm4Type7(0x46u, 1u); ib[n++] = 24u;        /* PC_CCU_INVALIDATE_DEPTH */
++    ib[n++] = Pm4Type7(0x46u, 1u); ib[n++] = 49u;        /* CACHE_INVALIDATE (UCHE) */
++    ib[n++] = Pm4Type7(0x26u, 0u);                       /* CP_WAIT_FOR_IDLE */
++    ib[n++] = Pm4Type4(0x8C00u, 2u); ib[n++] = cntl; ib[n++] = 0u;   /* RB_A2D_BLT_CNTL, PIXEL_CNTL */
++    ib[n++] = Pm4Type4(0x8400u, 1u); ib[n++] = cntl;                 /* GRAS_A2D_BLT_CNTL */
++    ib[n++] = Pm4Type4(0xACC0u, 1u); ib[n++] = (fmt << 3) | (0xFu << 12); /* SP_A2D_OUTPUT_INFO */
++
++    for (y0 = 0u; y0 < Height; y0 += SCANCOPY_BAND) {
++        ULONG band = min(SCANCOPY_BAND, Height - y0);
++        for (p = 0u; p < 2u; p++) {
++            ULONG rows = (band + 1u - p) / 2u;
++            ULONG x = p * shift;
++            ULONGLONG s = src + (ULONGLONG)(y0 + p) * SrcPitch;
++            ULONGLONG d = g_ScDstIova + (ULONGLONG)y0 * DstPitch + (ULONGLONG)((p * DstPitch) & ~63u);
++            if (rows == 0u || n + 32u > (PAGE_SIZE - 128u) / 4u) continue;
++            ib[n++] = Pm4Type4(0xB4C0u, 5u);             /* TPL1_A2D_SRC_TEXTURE_* */
++            ib[n++] = fmt | (1u << 20) | (1u << 22);
++            ib[n++] = Width | (rows << 15);
++            ib[n++] = (ULONG)s; ib[n++] = (ULONG)(s >> 32);
++            ib[n++] = ((SrcPitch * 2u) >> 6) << 9;
++            ib[n++] = Pm4Type4(0x8C17u, 4u);             /* RB_A2D_DEST_BUFFER_* */
++            ib[n++] = fmt | (SwapRB ? (1u << 10) : 0u);  /* WXYZ swaps R and B */
++            ib[n++] = (ULONG)d; ib[n++] = (ULONG)(d >> 32);
++            ib[n++] = (DstPitch * 2u) >> 6;
++            ib[n++] = Pm4Type4(0x8401u, 4u);             /* GRAS_A2D_SRC_XMIN..YMAX, .8 fixed */
++            ib[n++] = 0u; ib[n++] = (Width - 1u) << 8; ib[n++] = 0u; ib[n++] = (rows - 1u) << 8;
++            ib[n++] = Pm4Type4(0x8405u, 2u);             /* GRAS_A2D_DEST_TL, BR */
++            ib[n++] = x; ib[n++] = (x + Width - 1u) | ((rows - 1u) << 16);
++            ib[n++] = Pm4Type7(0x2Cu, 1u); ib[n++] = 3u; /* CP_BLIT BLIT_OP_SCALE */
++        }
++    }
++    ib[n++] = Pm4Type7(0x46u, 4u); ib[n++] = 29u;        /* PC_CCU_FLUSH_COLOR_TS */
++    ib[n++] = (ULONG)flushIova; ib[n++] = (ULONG)(flushIova >> 32); ib[n++] = ++g_ScSeq;
++    ib[n++] = Pm4Type7(0x26u, 0u);
++    DsbSy();
++
++    dwords = n;
++    if (!NT_SUCCESS(HwSubmitPrio(0u, &ibIova, &dwords, 1u, &fence))) {
++        KeReleaseMutex(&g_ScLock, FALSE);
++        return FALSE;
++    }
++    if (!HwWaitFenceEx(fence, 100u, FALSE)) {
++        *Failed = TRUE;
++        LogPrint("hw: scan copy did not complete (fence=%u)\n", fence);
++        KeReleaseMutex(&g_ScLock, FALSE);
++        return FALSE;
++    }
++    KeReleaseMutex(&g_ScLock, FALSE);
++    return TRUE;
++}
++
+ ULONG HwReadTsens(VOID)
+ {
+     /* Poll TSENS2 sensor 1 (gpuss-0) or sensor 5 (gpuss-4) */
+-- 
+2.43.0
+

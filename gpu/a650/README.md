@@ -6,7 +6,7 @@ ported from [SharkyWoA](https://github.com/SharkyWoA)'s Adreno 740 stack. AGPL-3
 
 | Part | Contents |
 |---|---|
-| `kmd-patches/` | pipa changes to the WDDM 2.7 kernel driver (apply with `git am` on the umi `Source/GPU` kmd tree): panel 1800x2880@120, SMMU handling, 670 MHz cap, KTZ8866 brightness, scanout timing |
+| `kmd-patches/` | pipa changes to the WDDM 2.7 kernel driver (apply with `git am` on the umi `Source/GPU` kmd tree): panel 1800x2880@120, SMMU handling, 670 MHz cap, KTZ8866 brightness, scanout timing, GPU screen copy |
 | `Adreno650.inf`, `switch.ps1`, `revert.ps1` | install one boot at a time with automatic revert. **Paths and the revert target are specific to the author's tablet** (it falls back to an older driver that is not published) |
 | `umd/build.sh` | Turnip + DXVK D3D11 UMD, ARM64 |
 | `umd/x64/` | ARM64EC build and ARM64X forwarder so x64 apps use the GPU |
@@ -16,6 +16,6 @@ ported from [SharkyWoA](https://github.com/SharkyWoA)'s Adreno 740 stack. AGPL-3
 - D3D11: desktop, Edge and Office on the GPU (ARM64 and x64). H.264 1080p hardware decode in Edge (separate Venus driver, not published).
 - D3D12: a simple test draws correctly (ARM64 and x64). DXIL shaders and real games are untested.
   `PIPA_D3D12_SM6=1` exposes shader model 6.x although A650 lacks `getfiberid`, so quad ops and non-compute wave ops do not work.
-- Display uses a CPU copy to the panel (~10 ms per full frame), so there is no steady 120 fps yet.
+- The GPU copies each frame to the panel (~3.5 ms; CPU fallback ~10 ms). Desktop animations measure 95-103 fps, not yet a steady 120. `GpuScanCopy=0` (DWORD, `HKLM\SYSTEM\CurrentControlSet\Services\Adreno740\Parameters`) turns the GPU copy off.
 - No 32-bit (x86) UMD; D3D9 / OpenGL / Vulkan for applications are not set up.
 - Firmware comes from your own device and is not included.
