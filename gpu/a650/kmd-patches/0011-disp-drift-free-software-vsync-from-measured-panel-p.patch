@@ -1,0 +1,179 @@
+From 0157975c97ec13ef21a7a1d701e2ea18f587e041 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 21:35:33 +0530
+Subject: [PATCH] disp: drift-free software vsync from measured panel period;
+ fix GpuScanCopy registry path (1.0.0.109)
+
+---
+ kmd/src/disp.c | 111 +++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 107 insertions(+), 4 deletions(-)
+
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index f9d5ac6..228b66e 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -68,7 +68,7 @@ static VOID DispLoadGpuScanCopyReg(VOID)
+     ULONG retLen = 0u;
+ 
+     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+-    RtlInitUnicodeString(&keyPath, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\Adreno740\\Parameters");
++    RtlInitUnicodeString(&keyPath, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\Adreno650\\Parameters");
+     InitializeObjectAttributes(&oa, &keyPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+     if (!NT_SUCCESS(ZwOpenKey(&hKey, KEY_READ, &oa)) || hKey == NULL) return;
+     RtlInitUnicodeString(&valName, L"GpuScanCopy");
+@@ -156,6 +156,16 @@ static PHYSICAL_ADDRESS         g_LatchedFlipAddr = {0};
+ static volatile LONG            g_DirectFlipBusy = 0;
+ static PEX_TIMER                g_VsyncTimer = NULL;
+ static PEX_TIMER                g_DpVsyncTimer = NULL;
++/* pipa: measured panel timing and drift-free software vsync schedule (100 ns units). */
++static LONGLONG                 g_PipaPeriod100ns = 83333LL;
++static ULONG                    g_PipaVtotal = 0u;      /* 0 = not measured */
++static ULONGLONG                g_PipaDeadline = 0ULL;
++static ULONGLONG                g_PipaTickStart = 0ULL;
++static ULONG                    g_PipaTicks = 0u;
++static volatile UCHAR          *g_PipaIntf1 = NULL;     /* SM8250 MDSS INTF_1 (DSI0), 0x0AE6B800 */
++#if PIPA_PORT
++static VOID DispPipaMeasurePanel(VOID);
++#endif
+ static volatile LONG            g_DpVsyncEnabled = 0;
+ static volatile LONGLONG        g_LastVsyncQpc = 0;
+ static volatile LONG            g_HwVsyncIrqCount = 0;
+@@ -3559,6 +3569,45 @@ static VOID MpoFlushTimerCb(PEX_TIMER Timer, PVOID Ctx)
+ }
+ 
+ /* g_VsyncLock protects the timer pointer and all changes to the IRQ mask. */
++#if PIPA_PORT
++/* The plain one-shot re-arm paced DWM at ~10 ms instead of the panel period: every late expiry
++ * was added to the next one.  Keep absolute deadlines so lateness does not accumulate, and pull
++ * them gently towards line 120 of the panel. */
++static LONGLONG DispPipaNextVsyncDelay100ns(BOOLEAN InitialSnap)
++{
++    ULONGLONG qpc;
++    ULONGLONG now = KeQueryInterruptTimePrecise(&qpc);
++    ULONGLONG period = (ULONGLONG)g_PipaPeriod100ns;
++
++    if (InitialSnap || g_PipaDeadline == 0ULL || now > g_PipaDeadline + 3ULL * period) {
++        g_PipaDeadline = now + period;
++        g_PipaTickStart = now;
++        g_PipaTicks = 0u;
++    } else {
++        g_PipaDeadline += period;
++        if (g_PipaIntf1 != NULL && g_PipaVtotal != 0u && !g_DisplayBlank) {
++            LONG err = (LONG)(MmioR32(g_PipaIntf1, DPU_INTF_LINE_COUNT_REG) & 0xFFFFu) - 120;
++            if (err > (LONG)(g_PipaVtotal / 2u)) err -= (LONG)g_PipaVtotal;
++            g_PipaDeadline -= ((LONGLONG)err * (LONGLONG)period) / ((LONGLONG)g_PipaVtotal * 16LL);
++        }
++        while (g_PipaDeadline < now + 10000ULL) {
++            g_PipaDeadline += period;               /* missed ticks are skipped, not bunched */
++        }
++        if (++g_PipaTicks == 1200u) {
++            static ULONG logged;
++            if (logged < 12u) {
++                logged++;
++                LogPrint("pipa: software vsync avg=%u us over 1200 ticks (panel period %u us)\n",
++                         (ULONG)((now - g_PipaTickStart) / 12000ULL), (ULONG)(period / 10ULL));
++            }
++            g_PipaTickStart = now;
++            g_PipaTicks = 0u;
++        }
++    }
++    return (LONGLONG)(g_PipaDeadline - now);
++}
++#endif
++
+ static VOID DispArmVsyncLocked(BOOLEAN InitialSnap)
+ {
+     EXT_SET_PARAMETERS params;
+@@ -3577,7 +3626,12 @@ static VOID DispArmVsyncLocked(BOOLEAN InitialSnap)
+         }
+     }
+     delay100ns = DispHwVsyncHealthy() ? DISP_HW_VSYNC_WATCHDOG_100NS
+-        : DispComputeNextVsyncDelay100ns(InterlockedCompareExchange(&g_TargetHz, 0, 0), InitialSnap);
++        :
++#if PIPA_PORT
++          DispPipaNextVsyncDelay100ns(InitialSnap);
++#else
++          DispComputeNextVsyncDelay100ns(InterlockedCompareExchange(&g_TargetHz, 0, 0), InitialSnap);
++#endif
+     ExInitializeSetTimerParameters(&params);
+     params.NoWakeTolerance = 0;
+     (void)ExSetTimer(g_VsyncTimer, -delay100ns, 0, &params);
+@@ -4094,6 +4148,9 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
+ #endif
+ 
+     DispLoadPanelStretchReg();
++#if PIPA_PORT
++    DispPipaMeasurePanel();
++#endif
+     if (g_DispPowerCbReg == NULL) {
+         NTSTATUS pst = PoRegisterPowerSettingCallback(
+             NULL, &kDispGuidConsoleDisplayState, DispConsoleDisplayCb, NULL, &g_DispPowerCbReg);
+@@ -4860,9 +4917,54 @@ static VOID CopyRowBurst64(PUCHAR Dst, const UCHAR *Src, SIZE_T Bytes)
+  * frame 8.3 ms, so start it just after scanout has begun a frame: the beam stays ahead of the writer
+  * for the whole copy (no tear line), at the price of one copy per two refreshes. */
+ static PEX_TIMER g_PipaSyncTimer;
+-static volatile UCHAR *g_PipaIntf1;              /* SM8250 MDSS INTF_1 (DSI0), 0x0AE6B800 */
+ static BOOLEAN   g_PipaSyncBroken;
+ 
++/* Measure the panel's real frame period and line count once, from the INTF_1 counters. */
++static BOOLEAN DispPipaWaitFrameEdge(PULONG Count, PULONGLONG Time, PULONG MaxLine)
++{
++    ULONG first = MmioR32(g_PipaIntf1, 0x0ACu);      /* INTF_FRAME_COUNT */
++    ULONGLONG qpc, start = KeQueryInterruptTimePrecise(&qpc);
++    for (;;) {
++        ULONG c = MmioR32(g_PipaIntf1, 0x0ACu);
++        ULONG line = MmioR32(g_PipaIntf1, DPU_INTF_LINE_COUNT_REG) & 0xFFFFu;
++        ULONGLONG now = KeQueryInterruptTimePrecise(&qpc);
++        if (line > *MaxLine) *MaxLine = line;
++        if (c != first) { *Count = c; *Time = now; return TRUE; }
++        if (now - start > 400000ULL) return FALSE;   /* 40 ms: counter not running */
++        KeStallExecutionProcessor(2u);
++    }
++}
++
++static VOID DispPipaMeasurePanel(VOID)
++{
++    ULONG c0 = 0u, c1 = 0u, maxLine = 0u;
++    ULONGLONG t0 = 0ULL, t1 = 0ULL;
++    LARGE_INTEGER wait;
++
++    if (g_PipaIntf1 == NULL) {
++        PHYSICAL_ADDRESS pa;
++        pa.QuadPart = SM8250_MDSS_BASE_PA + 0x6B800ULL;
++        g_PipaIntf1 = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
++        if (g_PipaIntf1 == NULL) return;
++    }
++    if (!DispPipaWaitFrameEdge(&c0, &t0, &maxLine)) {
++        LogPrint("pipa: panel frame counter not running, keeping 8333 us\n");
++        return;
++    }
++    wait.QuadPart = -4000000LL;                      /* 400 ms */
++    KeDelayExecutionThread(KernelMode, FALSE, &wait);
++    if (!DispPipaWaitFrameEdge(&c1, &t1, &maxLine) || c1 == c0) return;
++    {
++        ULONGLONG period = (t1 - t0) / (ULONGLONG)(c1 - c0);
++        LogPrint("pipa: panel measured period=%u us frames=%u max_line=%u\n",
++                 (ULONG)(period / 10ULL), c1 - c0, maxLine);
++        if (period >= 60000ULL && period <= 180000ULL) {
++            g_PipaPeriod100ns = (LONGLONG)period;
++            if (maxLine > 2880u && maxLine < 6000u) g_PipaVtotal = maxLine + 1u;
++        }
++    }
++}
++
+ static VOID DispPipaWaitScanStart(BOOLEAN Ahead)
+ {
+     static ULONG logged;
+@@ -4899,7 +5001,8 @@ static VOID DispPipaWaitScanStart(BOOLEAN Ahead)
+         prev = cur;
+         /* GPU copy outruns the beam: start while the beam finishes the old frame, so the
+          * copy stays ahead of it in the next one. */
+-        if (Ahead && cur >= 2200u && cur <= 2750u) {
++        if (Ahead && cur >= (g_PipaVtotal ? (g_PipaVtotal * 71u) / 100u : 2200u) &&
++            cur <= (g_PipaVtotal ? (g_PipaVtotal * 89u) / 100u : 2750u)) {
+             return;
+         }
+         if (!Ahead && wrapped && cur >= 60u) {
+-- 
+2.43.0
+

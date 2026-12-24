@@ -16,6 +16,6 @@ ported from [SharkyWoA](https://github.com/SharkyWoA)'s Adreno 740 stack. AGPL-3
 - D3D11: desktop, Edge and Office on the GPU (ARM64 and x64). H.264 1080p hardware decode in Edge (separate Venus driver, not published).
 - D3D12: a simple test draws correctly (ARM64 and x64). DXIL shaders and real games are untested.
   `PIPA_D3D12_SM6=1` exposes shader model 6.x although A650 lacks `getfiberid`, so quad ops and non-compute wave ops do not work.
-- The GPU copies each frame to the panel (~3.5 ms; CPU fallback ~10 ms). Desktop animations measure 95-103 fps, not yet a steady 120. `GpuScanCopy=0` (DWORD, `HKLM\SYSTEM\CurrentControlSet\Services\Adreno740\Parameters`) turns the GPU copy off.
+- The GPU copies each frame to the panel (~3.5 ms; CPU fallback ~10 ms). Since 1.0.0.109 the software vsync follows the measured panel period: desktop compositing measures 119 fps idle and 118-119 scrolling; Start menu and Settings opening still drop a few frames (DwmFlush sampling, single run). `GpuScanCopy=0` (DWORD, `HKLM\SYSTEM\CurrentControlSet\Services\Adreno650\Parameters`) turns the GPU copy off.
 - No 32-bit (x86) UMD; D3D9 / OpenGL / Vulkan for applications are not set up.
 - Firmware comes from your own device and is not included.
