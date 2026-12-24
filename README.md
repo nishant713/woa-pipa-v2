@@ -28,7 +28,8 @@ Bring-up notes, patches and tooling for running **Windows 11 Pro ARM64** on the
 | **Front camera** (hi846) | ✅ own driver [`drivers/pipacam`](drivers/pipacam) + Windows 11 virtual camera "pipa front camera": works in browsers, Media Foundation apps, the Windows Camera app and Settings; a fix for the preview freezing after a few seconds is not yet confirmed by eye. See [`docs/CAMERA.md`](docs/CAMERA.md) |
 | Sensors (accelerometer/gyro, ambient light) | ✅ auto-rotate and auto-brightness, [`drivers/pipasensors`](drivers/pipasensors) |
 | CPU frequency scaling | ✅ own governor [`drivers/pipadvfs`](drivers/pipadvfs) |
-| Rear camera, fast charging, modern standby | ⏳ not started / not working |
+| USB charging (5 V) | ✅ own driver [`drivers/pipachg`](drivers/pipachg): raises the PM8150B input limit from the 500 mA default to what the source advertises (max 2 A). Tested on one laptop USB-C port only |
+| Rear camera, fast charging (USB-PD / charge pump), modern standby | ⏳ not started / not working |
 | **Ubuntu 26.04 dual boot** | ✅ GRUB menu on the ESP (no PC needed to switch), GPU-accelerated Linux, Wi-Fi, Bluetooth, speakers. See [`docs/LINUX_DUALBOOT.md`](docs/LINUX_DUALBOOT.md) |
 
 Details: [`docs/STATUS_LOG.md`](docs/STATUS_LOG.md) · PEP debugging: [`docs/PEP_FINDINGS.md`](docs/PEP_FINDINGS.md) · Plan: [`docs/ROADMAP.md`](docs/ROADMAP.md) · UEFI build: [`uefi/BUILD.md`](uefi/BUILD.md)
