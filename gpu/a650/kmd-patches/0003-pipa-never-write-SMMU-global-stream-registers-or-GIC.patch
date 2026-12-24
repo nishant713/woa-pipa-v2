@@ -1,0 +1,228 @@
+From d98fee2e62d04378c4ede37f93465b5a73bb2146 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 23:22:58 +0530
+Subject: [PATCH 3/9] pipa: never write SMMU global/stream registers or GIC;
+ use firmware's banks; mask MDSS vsync IRQ
+
+---
+ kmd/src/disp.c |  6 +++-
+ kmd/src/hw.c   | 91 +++++++++++++++++++++++++++++++++++---------------
+ 2 files changed, 70 insertions(+), 27 deletions(-)
+
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index 8282dc0..63361e6 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -657,7 +657,11 @@ static BOOLEAN DispSetIntfVsyncIrqMask(BOOLEAN Enable)
+  * confirmed connection. A failed connect does not establish Dxgkrnl ownership. */
+ static VOID DispConnectMdssInterrupt(VOID)
+ {
+-    if (PIPA_PORT) return;   /* software vsync only; leave the MDSS line alone */
++    if (PIPA_PORT) {   /* software vsync only; mask MDSS TOP0 so the shared ISR never sees it */
++        InterlockedExchange(&g_MdssIrqDeclared, 1);
++        (void)DispSetIntfVsyncIrqMask(FALSE);
++        return;
++    }
+     DXGK_DEVICE_INFO info;
+     PCM_RESOURCE_LIST res;
+     PCM_PARTIAL_RESOURCE_DESCRIPTOR desc;
+diff --git a/kmd/src/hw.c b/kmd/src/hw.c
+index 50ef074..093e700 100644
+--- a/kmd/src/hw.c
++++ b/kmd/src/hw.c
+@@ -132,8 +132,10 @@
+ #define PDC_GPU_ENABLE_PDC         0x4500U
+ #define PDC_GPU_SEQ_START_ADDR     0x4520U
+ 
+-#define CB0_OFF                    0x08000U /* SM8250 GPU SMMU CB0 @ 0x03DA8000 */
+-#define CB2_OFF                    0x0A000U /* SM8250 GPU SMMU CB2 @ 0x03DAA000 */
++#define CB0_OFF                    g_Cb0Off /* pipa: firmware's bank */
++static ULONG g_Cb0Off = 0x08000U; // /* SM8250 GPU SMMU CB0 @ 0x03DA8000 */
++#define CB2_OFF                    g_Cb2Off
++static ULONG g_Cb2Off = 0x0A000U; // /* SM8250 GPU SMMU CB2 @ 0x03DAA000 */
+ #define K_ATTR_PTE_NG              0x0000000000000800ULL /* ARM_LPAE_PTE_nG (ASID-tagged TTBR0 user PTEs) */
+ #define K_ATTR_SQE_RX              0x0000000000000EC3ULL /* RO+X NC OSH nG=1 */
+ #define K_ATTR_GPU_RW              0x0060000000000E43ULL /* RW+NX NC OSH nG=1 */
+@@ -211,6 +213,7 @@ static volatile UCHAR * g_Gpucc = NULL;
+ static volatile UCHAR * g_CxMisc = NULL;
+ static volatile UCHAR * g_Rscc = NULL;
+ static volatile UCHAR * g_Pdc = NULL;
++static BOOLEAN PipaFindSmmuBanks(VOID);
+ static volatile UCHAR * g_Smmu = NULL;
+ static volatile UCHAR * g_Gmu = NULL;
+ static volatile UCHAR * g_Kgsl = NULL;
+@@ -368,6 +371,8 @@ static __inline VOID W64(volatile UCHAR * base, ULONG off, ULONGLONG v)
+     DmbSy();
+ }
+ 
++/* pipa: SMR/S2CR/CBAR/CBA2R/sCR0 belong to the firmware; writing SMR/S2CR freezes the SoC. */
++static __inline VOID SmG(ULONG off, ULONG v) { if (!PIPA_PORT) W32(g_Smmu, off, v); }
+ static __inline ULONG KgslR32(ULONG dw) { return R32(g_Kgsl, dw * 4u); }
+ static __inline VOID  KgslW32(ULONG dw, ULONG v) { W32(g_Kgsl, dw * 4u, v); }
+ static __inline ULONG GmuDwR32Base(volatile UCHAR *gmu, ULONG dw) { return R32(gmu, (dw - 0x1A800u) * 4u); }
+@@ -1618,6 +1623,7 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
+     g_Smmu   = MapIo(PA_KGSL_SMMU, SZ_KGSL_SMMU);
+     g_Tsens2 = MapIo(PA_TSENS2, SZ_TSENS2); /* SM8250 TSENS0 (0x0C263000, sensor 15 = gpuss-0-usr) */
+     if (!g_Gmu || !g_Rscc || !g_Pdc || !g_Smmu) return FALSE;
++    if (PIPA_PORT && !PipaFindSmmuBanks()) return FALSE;
+     LogPrint("hw: [3c] mapped; reading GMU_CM3_SYSRESET & CB2\n");
+     if (R32(g_Gmu, GMU_CM3_SYSRESET) != 1u || (R32(g_Smmu, CB2_OFF) & 1u) != 0) {
+         LogPrint("hw: GMU or CB2 not clean at start (rst=%x cb2=%x)\n",
+@@ -1709,22 +1715,22 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
+ 
+     /* Program KGSL-SMMU CB2 for GMU (SID 5, ASID 2) */
+     LogPrint("hw: [3e] a650_gmu.bin loaded, programming SMMU CB2\n");
+-    W32(g_Smmu, 0x0C08u, (R32(g_Smmu, 0x0C08u) & ~0x30000u) | 0x20000u);
++    SmG(0x0C08u, (R32(g_Smmu, 0x0C08u) & ~0x30000u) | 0x20000u);
+     {
+         ULONG nsacr = R32(g_Smmu, 0x0010u);
+-        if (nsacr & (1u << 26)) W32(g_Smmu, 0x0010u, nsacr & ~(1u << 26));
++        if (nsacr & (1u << 26)) SmG(0x0010u, nsacr & ~(1u << 26));
+     }
+-    W32(g_Smmu, 0x0070u, 0xFFFFFFFFu);
++    SmG(0x0070u, 0xFFFFFFFFu);
+     if (!PollBit0Clear(g_Smmu, 0x0074u, 1000u)) return FALSE;
+-    W32(g_Smmu, 0x0000u, (R32(g_Smmu, 0x0000u) & ~0x00C0FC37u) | 0x00C00406u);
++    SmG(0x0000u, (R32(g_Smmu, 0x0000u) & ~0x00C0FC37u) | 0x00C00406u);
+ 
+     W32(g_Smmu, CB2_OFF + 0x000u, 0u);
+-    W32(g_Smmu, CB2_OFF + 0x004u, 0x0000032Bu);
++    if (!PIPA_PORT) W32(g_Smmu, CB2_OFF + 0x004u, 0x0000032Bu);
+     W32(g_Smmu, CB2_OFF + 0x610u, 2u);
+     W32(g_Smmu, CB2_OFF + 0x7F0u, 0xFFFFFFFFu);
+     if (!PollBit0Clear(g_Smmu, CB2_OFF + 0x7F4u, 1000u)) return FALSE;
+-    W32(g_Smmu, 0x1808u, 1u);
+-    W32(g_Smmu, 0x1008u, 0x0001F300u);
++    SmG(0x1808u, 1u);
++    SmG(0x1008u, 0x0001F300u);
+     W32(g_Smmu, CB2_OFF + 0x010u, 0x00038071u);
+     W32(g_Smmu, CB2_OFF + 0x030u, 0x00803519u);
+     W64(g_Smmu, CB2_OFF + 0x020u, g_GmuPoolPa | (2ULL << 48));
+@@ -1742,12 +1748,12 @@ static BOOLEAN BootPowerAndGmuLocked(PUCHAR fwBuf)
+         ULONG smr = R32(g_Smmu, 0x0800u + s * 4u);
+         if ((smr & 0x80000000u) && ((smr & 0x7FFFu) == 5u) && s != 2u) {
+             LogPrint("hw: clearing conflicting SMR[%u]=0x%08x\n", s, smr);
+-            W32(g_Smmu, 0x0800u + s * 4u, 0u);
++            SmG(0x0800u + s * 4u, 0u);
+         }
+     }
+-    W32(g_Smmu, 0x0048u, 0xFFFFFFFFu); /* clear SMMU GFSR */
+-    W32(g_Smmu, 0x0808u, 0x84000005u); /* SM8250 GMU SID 5, mask 0x400 */
+-    W32(g_Smmu, 0x0C08u, 0x00000302u);
++    SmG(0x0048u, 0xFFFFFFFFu); /* clear SMMU GFSR */
++    SmG(0x0808u, 0x84000005u); /* SM8250 GMU SID 5, mask 0x400 */
++    SmG(0x0C08u, 0x00000302u);
+     g_Cb2Active = TRUE;
+     LogPrint("hw: [3f] CB2 programmed, loading RSCC ucode...\n");
+ 
+@@ -2648,10 +2654,10 @@ static BOOLEAN DisableCb0Locked(VOID)
+         KeReleaseMutex(&g_TlbLock, FALSE);
+         return g_Cb0SafeFree;
+     }
+-    W32(g_Smmu, 0x0C00u, 0x00020000u);
+-    W32(g_Smmu, 0x0C04u, 0x00020000u);
+-    W32(g_Smmu, 0x0800u, 0u);
+-    W32(g_Smmu, 0x0804u, 0u);
++    SmG(0x0C00u, 0x00020000u);
++    SmG(0x0C04u, 0x00020000u);
++    SmG(0x0800u, 0u);
++    SmG(0x0804u, 0u);
+     W32(g_Smmu, CB0_OFF + 0x000u, 0u);
+     W32(g_Smmu, CB0_OFF + 0x618u, 0u);
+     W32(g_Smmu, CB0_OFF + 0x7F0u, 0xFFFFFFFFu);
+@@ -2744,13 +2750,13 @@ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
+     }
+ 
+     if (g_Cb2Active && g_Smmu != NULL) {
+-        W32(g_Smmu, 0x0C08u, 0x00020302u);
++        SmG(0x0C08u, 0x00020302u);
+         W32(g_Smmu, CB2_OFF + 0x000u, 0u);
+         W32(g_Smmu, CB2_OFF + 0x610u, 2u);
+         W32(g_Smmu, CB2_OFF + 0x7F0u, 0xFFFFFFFFu);
+         (void)PollBit0Clear(g_Smmu, CB2_OFF + 0x7F4u, 1000u);
+-        W32(g_Smmu, 0x0808u, 0u);
+-        W32(g_Smmu, 0x0C08u, 0x00020000u);
++        SmG(0x0808u, 0u);
++        SmG(0x0C08u, 0x00020000u);
+         if (R32(g_Smmu, CB2_OFF) != 0 || (R32(g_Smmu, CB2_OFF + 0x7F4u) & 1u) != 0) safeFreeGmu = FALSE;
+         g_Cb2Active = FALSE;
+     }
+@@ -2827,8 +2833,41 @@ static VOID HwStopLocked(VOID)
+ 
+ static VOID HwDcvsResetStateLocked(VOID);
+ 
++static BOOLEAN PipaBankFor(ULONG sid, PULONG bankOff)
++{
++    for (ULONG i = 0; i < 16u; i++) {
++        ULONG smr = R32(g_Smmu, 0x0800u + i * 4u);
++        ULONG mask = (smr >> 16) & 0x7FFFu;
++        ULONG s2cr;
++        if ((smr & 0x80000000u) == 0u || ((sid ^ (smr & 0x7FFFu)) & ~mask & 0x7FFFu) != 0u) continue;
++        s2cr = R32(g_Smmu, 0x0C00u + i * 4u);
++        if (((s2cr >> 16) & 3u) != 0u || (s2cr & 0xFFu) > 4u) return FALSE;  /* not a translation bank */
++        *bankOff = 0x8000u + (s2cr & 0xFFu) * 0x1000u;
++        LogPrint("hw: pipa SID %u -> SMR[%u]=%08x bank %u\n", sid, i, smr, s2cr & 0xFFu);
++        return TRUE;
++    }
++    return FALSE;
++}
++
++/* The firmware can add these routes late in boot (seen 38 s after a forced restart). */
++static BOOLEAN PipaFindSmmuBanks(VOID)
++{
++    for (ULONG s = 0; s < 60u; s++) {
++        ULONG gpu = 0, gmu = 0;
++        if (PipaBankFor(0u, &gpu) && PipaBankFor(5u, &gmu) && gpu != gmu) {
++            g_Cb0Off = gpu; g_Cb2Off = gmu;
++            W32(g_Smmu, CB2_OFF, 0u);   /* GMU is still in reset here */
++            return TRUE;
++        }
++        SleepMs(1000u);
++    }
++    LogPrint("hw: pipa: no firmware SMMU route for GPU/GMU after 60 s\n");
++    return FALSE;
++}
++
+ static BOOLEAN QtbEcatsVerifyLocked(ULONGLONG TestVa, ULONGLONG ExpPa, PULONGLONG OutPa)
+ {
++    if (PIPA_PORT) { if (OutPa != NULL) *OutPa = ExpPa; return TRUE; }  /* no QTB pokes on pipa */
+     volatile UCHAR *qtb = MapIo(PA_GPU_QTB, SZ_GPU_QTB);
+     BOOLEAN matched = TRUE;
+     /* Under CB0_TCR2 SEP=UPSTREAM (mainline arm-smmu.h), GPU 49-bit TTBR1 addresses
+@@ -2889,10 +2928,10 @@ static BOOLEAN ProgramCb0Locked(BOOLEAN SplitMode)
+      * writing 0x03DA6008 hangs the AXI bus (CLOCK_WATCHDOG_TIMEOUT). */
+     g_PrrHwActive = FALSE;
+ 
+-    W32(g_Smmu, 0x0C00u, 0x00020000u); W32(g_Smmu, 0x0C04u, 0x00020000u);
++    SmG(0x0C00u, 0x00020000u); SmG(0x0C04u, 0x00020000u);
+     W32(g_Smmu, CB0_OFF + 0x000u, 0u);
+-    W32(g_Smmu, CB0_OFF + 0x004u, actlr);
+-    W32(g_Smmu, 0x1800u, 1u); W32(g_Smmu, 0x1000u, 0x0001F300u);
++    if (!PIPA_PORT) W32(g_Smmu, CB0_OFF + 0x004u, actlr);
++    SmG(0x1800u, 1u); SmG(0x1000u, 0x0001F300u);
+     W32(g_Smmu, CB0_OFF + 0x010u, A740_SMMU_TCR2_AARCH64_36B);
+     W32(g_Smmu, CB0_OFF + 0x030u, tcr);
+     W64(g_Smmu, CB0_OFF + 0x020u, ttbr0);
+@@ -2904,8 +2943,8 @@ static BOOLEAN ProgramCb0Locked(BOOLEAN SplitMode)
+     W32(g_Smmu, CB0_OFF + 0x7F0u, 0xFFFFFFFFu);
+     if (!PollBit0Clear(g_Smmu, CB0_OFF + 0x7F4u, 1000u)) return FALSE;
+     W32(g_Smmu, CB0_OFF + 0x000u, 0x00001167u);
+-    W32(g_Smmu, 0x0C00u, 0u); W32(g_Smmu, 0x0800u, 0x84010000u); /* SM8250 GPU SID 0, mask 0x401 */
+-    W32(g_Smmu, 0x0C04u, 0u); W32(g_Smmu, 0x0804u, 0u);          /* avoid SMR overlap with SMR[0] */
++    SmG(0x0C00u, 0u); SmG(0x0800u, 0x84010000u); /* SM8250 GPU SID 0, mask 0x401 */
++    SmG(0x0C04u, 0u); SmG(0x0804u, 0u);          /* avoid SMR overlap with SMR[0] */
+     g_Cb0Active = TRUE;
+     g_ActiveTtbr0Pa = g_DefaultAs->L1Pa;
+     g_ActiveAsid = A740_ASID_KERNEL_CB0;
+@@ -3275,7 +3314,7 @@ static VOID HwGicWaitRwpDirql(VOID)
+  * clears stale latched pending/active bits -> refreshes GICD_IROUTER -> re-enables SPI. */
+ static VOID HwHealGicSpiDirql(ULONG IntId)
+ {
+-    if (g_Gicd == NULL || IntId < 32u || IntId >= 1020u) return;
++    if (PIPA_PORT || g_Gicd == NULL || IntId < 32u || IntId >= 1020u) return;  /* GIC is Windows' */
+     ULONG reg  = (IntId >> 5) * 4u;
+     ULONG mask = 1u << (IntId & 31u);
+ 
+-- 
+2.43.0
+

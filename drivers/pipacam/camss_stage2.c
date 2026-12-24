@@ -1260,7 +1260,9 @@ static VOID CamStreamThread(PVOID ctx)
             LogFlush();
             lastFrameTick = now;
         }
-        if (now - (ULONG)InterlockedCompareExchange(&g_lastClientTick, 0, 0) > 5000u) {
+        /* signed: GET_FRAME may store a tick newer than 'now' (sampled at the loop top); unsigned that read as
+         * ~49 days idle and stopped the stream */
+        if ((LONG)(now - (ULONG)InterlockedCompareExchange(&g_lastClientTick, 0, 0)) > 5000) {
             LogLine("stream: no client for 5 s - stopping");
             break;
         }

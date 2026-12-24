@@ -127,7 +127,33 @@ struct Producer {
    float wb[3] = { 1.f, 1.f, 1.f };
    uint8_t gamma[1024];
    DWORD lastLog = 0;
+   DWORD lastStart = 0;
    unsigned long got = 0;
+   int rot = 0;                       /* clockwise degrees applied to the output, follows the screen */
+   mutable uint32_t *view = nullptr;  /* rotated picture at the output size */
+   mutable size_t viewLen = 0;
+   DWORD rotTick = 0;
+
+   static DWORD regDword(const wchar_t *key, const wchar_t *name, DWORD def)
+   {
+      DWORD v = 0, n = sizeof v;
+      if (RegGetValueW(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_DWORD, NULL, &v, &n)) return def;
+      return v;
+   }
+   /* The sensor is fixed to the body, upright when the panel is in its native portrait orientation.
+    * Override: HKLM\SOFTWARE\pipacam, DWORD Rotate = 0/90/180/270. */
+   void updateRotation()
+   {
+      DWORD now = GetTickCount();
+      if (rotTick && now - rotTick < 500) return;
+      rotTick = now ? now : 1;
+      DWORD o = regDword(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AutoRotation", L"LastOrientation", 3);
+      int r = (int)((360 - (o & 3) * 90) % 360);
+      DWORD f = regDword(L"SOFTWARE\\pipacam", L"Rotate", 0xFFFFFFFF);
+      if (f != 0xFFFFFFFF) r = (int)((f % 360) / 90 * 90);
+      if (r != rot) LOG("rotation %d (orientation %lu)", r, o);
+      rot = r;
+   }
 
    bool open()
    {
@@ -162,6 +188,7 @@ struct Producer {
       free(nv12); nv12 = nullptr;
       free(bgra); bgra = nullptr;
       free(full); full = nullptr;
+      free(view); view = nullptr; viewLen = 0;
    }
    void ae(double meanG)
    {
@@ -192,12 +219,21 @@ struct Producer {
       if (dev == INVALID_HANDLE_VALUE) return false;
       if (!DeviceIoControl(dev, IOCTL_PIPACAM_GET_FRAME, &seq, sizeof seq, frame, bytes, &br, NULL) || br < bytes) {
          DWORD now = GetTickCount();
-         if (now - lastLog > 5000) { lastLog = now; LOG("GET_FRAME failed %lu", GetLastError()); }
+         const DWORD err = GetLastError();
+         if (now - lastLog > 5000) { lastLog = now; LOG("GET_FRAME failed %lu", err); }
+         /* 21: the driver stream stopped (idle stop, or another handle stopped it): start it again */
+         if (err == ERROR_NOT_READY && now - lastStart > 1000) {
+            lastStart = now;
+            seq = 0;
+            BOOL ok = DeviceIoControl(dev, IOCTL_PIPACAM_START, &ctrl, sizeof ctrl, NULL, 0, &br, NULL);
+            LOG("PipaCam restart -> %d", ok);
+         }
          return false;
       }
       const PIPACAM_FRAME_HDR *h = (const PIPACAM_FRAME_HDR *)frame;
       seq = h->seq;
       got++;
+      updateRotation();
       const uint8_t *raw = frame + sizeof *h;
       double sr = 0, sg = 0, sb = 0;
       const float k = 1.0667f;
@@ -240,7 +276,7 @@ struct Producer {
             }
          }
       }
-      if (wantFull) {
+      if (wantFull || rot) {
          if (!full) full = (uint32_t *)calloc((size_t)1632 * 1224, 4);
          if (full) {
             /* full size: each 2x2 GBRG cell gives 4 pixels - own green, shared red/blue */
@@ -293,11 +329,65 @@ struct Producer {
    }
 };
 
+/* Rotate the full picture into a W x H buffer (bilinear).  90/270 turn the 4:3 sensor picture into a 3:4
+ * one, so the centre 4:3 part of it is used and the frame stays landscape without black bars. */
+static void rotate_view(const uint32_t *src, int rot, uint32_t *dst, int W, int H)
+{
+   const int SW = 1632, SH = 1224;
+   /* source position in 16.16 as a function of the output pixel: s = s0 + x * dx + y * dy */
+   int64_t x0, y0, xx, xy, yx, yy;                  /* sx = x0 + ox*xx + oy*xy, sy = y0 + ox*yx + oy*yy */
+   if (rot == 180) {
+      xx = -((int64_t)SW << 16) / W; xy = 0; x0 = ((int64_t)(SW - 1) << 16);
+      yx = 0; yy = -((int64_t)SH << 16) / H; y0 = ((int64_t)(SH - 1) << 16);
+   } else {
+      const int cw = SH, ch = SH * 3 / 4, top = (SW - ch) / 2;     /* crop of the rotated picture */
+      const int64_t stepx = ((int64_t)cw << 16) / W, stepy = ((int64_t)ch << 16) / H;
+      xx = 0; yy = 0;
+      if (rot == 90) {                              /* sx = ry, sy = SH-1-rx */
+         xy = stepy; x0 = (int64_t)top << 16;
+         yx = -stepx; y0 = (int64_t)(SH - 1) << 16;
+      } else {                                      /* 270: sx = SW-1-ry, sy = rx */
+         xy = -stepy; x0 = (int64_t)(SW - 1 - top) << 16;
+         yx = stepx; y0 = 0;
+      }
+   }
+   for (int oy = 0; oy < H; oy++) {
+      int64_t sx = x0 + oy * xy, sy = y0 + oy * yy;
+      uint32_t *o = dst + (size_t)oy * W;
+      for (int ox = 0; ox < W; ox++, sx += xx, sy += yx) {
+         int ix = (int)(sx >> 16), iy = (int)(sy >> 16);
+         ix = ix < 0 ? 0 : ix > SW - 2 ? SW - 2 : ix;
+         iy = iy < 0 ? 0 : iy > SH - 2 ? SH - 2 : iy;
+         const uint32_t fx = (uint32_t)(sx >> 8) & 255, fy = (uint32_t)(sy >> 8) & 255;
+         const uint32_t *p = src + (size_t)iy * SW + ix;
+         const uint32_t a = p[0], b = p[1], c = p[SW], d = p[SW + 1];
+         const uint32_t rb0 = (((a & 0xFF00FF) * (256 - fx) + (b & 0xFF00FF) * fx) >> 8) & 0xFF00FF;
+         const uint32_t rb1 = (((c & 0xFF00FF) * (256 - fx) + (d & 0xFF00FF) * fx) >> 8) & 0xFF00FF;
+         const uint32_t g0 = (((a & 0x00FF00) * (256 - fx) + (b & 0x00FF00) * fx) >> 8) & 0x00FF00;
+         const uint32_t g1 = (((c & 0x00FF00) * (256 - fx) + (d & 0x00FF00) * fx) >> 8) & 0x00FF00;
+         const uint32_t rb = ((rb0 * (256 - fy) + rb1 * fy) >> 8) & 0xFF00FF;
+         const uint32_t g = ((g0 * (256 - fy) + g1 * fy) >> 8) & 0x00FF00;
+         o[ox] = 0xFF000000u | rb | g;
+      }
+   }
+}
+
 /* picture -> one output frame (W x H, NV12 or RGB32) at dst with the given pitch */
 static void render_frame(const Producer &pr, int W, int H, bool rgb, BYTE *dst, LONG pitch)
 {
    const uint32_t *src = (W > OW && pr.full) ? pr.full : pr.bgra;
-   const int SW = (src == pr.full) ? 1632 : OW, SH = (src == pr.full) ? 1224 : OH;
+   int SW = (src == pr.full) ? 1632 : OW, SH = (src == pr.full) ? 1224 : OH;
+   if (pr.rot && pr.full) {
+      if (pr.viewLen < (size_t)W * H) {
+         free(pr.view);
+         pr.view = (uint32_t *)malloc((size_t)W * H * 4);
+         pr.viewLen = pr.view ? (size_t)W * H : 0;
+      }
+      if (pr.view) {
+         rotate_view(pr.full, pr.rot, pr.view, W, H);
+         src = pr.view; SW = W; SH = H;
+      }
+   }
    if (!src) {
       for (int y = 0; y < H; y++) memset(dst + (LONG_PTR)y * pitch, rgb ? 0x80 : 128, rgb ? W * 4 : W);
       if (!rgb) for (int y = 0; y < H / 2; y++) memset(dst + (LONG_PTR)(H + y) * pitch, 128, W);
@@ -866,8 +956,10 @@ void Stream::run()
       bool fresh = prodOpen && prod.next();     /* blocks up to ~250 ms for a sensor frame */
       if (!prodOpen) Sleep(1000 / FPS);           /* no camera: gray frames at the frame rate */
       else if (!fresh) Sleep(5);
-      /* hand the newest picture to every outstanding request */
-      for (;;) {
+      /* One sample per pass, then fetch again. Draining every outstanding request here never returns
+       * when the app re-requests as fast as we render: the same picture repeats and the driver's 5 s
+       * idle stop fires. */
+      for (int once = 0; once < 1; once++) {
          IUnknown *tok = nullptr;
          EnterCriticalSection(&cs);
          if (shutdown || state != MF_STREAM_STATE_RUNNING || pending == 0) { LeaveCriticalSection(&cs); break; }

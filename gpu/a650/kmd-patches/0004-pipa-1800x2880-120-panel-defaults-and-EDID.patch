@@ -1,0 +1,89 @@
+From cf412ad4741395345691340622992f18595942bc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 23:38:34 +0530
+Subject: [PATCH 4/9] pipa: 1800x2880@120 panel defaults and EDID
+
+---
+ kmd/src/disp.c | 25 ++++++++++++++++---------
+ 1 file changed, 16 insertions(+), 9 deletions(-)
+
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index 63361e6..c3ab1e6 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -18,8 +18,9 @@
+ 
+ #include "../mdp_scanout.h"
+ #define SHENG_FB_PA_DEFAULT   0x9C000000ULL
+-#define SHENG_FB_WIDTH        1080u
+-#define SHENG_FB_HEIGHT       2340u
++#define SHENG_FB_WIDTH        (PIPA_PORT ? 1800u : 1080u)
++#define SHENG_FB_HEIGHT       (PIPA_PORT ? 2880u : 2340u)
++#define SHENG_BOOT_HZ         (PIPA_PORT ? 120u : 60u)
+ #define SHENG_FB_PITCH        (SHENG_FB_WIDTH * 4u)
+ 
+ #define SHENG_PA_DISP_CC      0x0AF00000ULL
+@@ -98,7 +99,7 @@ static VOID DispSavePanelStretchReg(ULONG StretchFill)
+ }
+ static BOOLEAN                  g_TimerResSet = FALSE;
+ static volatile LONG            g_VsyncEnabled = 0;
+-static volatile LONG            g_TargetHz = 60;
++static volatile LONG            g_TargetHz = SHENG_BOOT_HZ;
+ static volatile LONG            g_BrightnessPct = 73; /* Matches mainline ktz8866.c DEFAULT_BRIGHTNESS=1500/2047 */
+ static BOOLEAN                  g_LutActive = FALSE;
+ static BOOLEAN                  g_LastScanRgba = FALSE;
+@@ -3901,8 +3902,8 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
+     g_VsyncSwWatchdogFires = 0;
+     g_VsyncSwBlank = g_HwVsyncDelivered = g_HwVsyncMaskRepairs = 0;
+     g_MdssIsrCount = 0;
+-    g_TargetHz = 60;
+-    g_HwPanelHz = 60u;
++    g_TargetHz = SHENG_BOOT_HZ;
++    g_HwPanelHz = SHENG_BOOT_HZ;
+     g_ScanCount = 0;
+     g_ScanWinCount = 0;
+     g_ScanUsSum = 0;
+@@ -3967,7 +3968,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
+     /* SM8250: software 60Hz VSync; skip SM8550 MDSS IRQ, KTZ8866 I2C backlight, and DP Alt-Mode */
+     g_DispStarted = TRUE;
+     g_TimerResSet = FALSE;
+-    g_HwPanelHz = 60u;
++    g_HwPanelHz = SHENG_BOOT_HZ;
+     KeInitializeMutex(&g_MdssIovaLock, 0);
+     g_MdssIovaLockInit = TRUE;
+     RtlZeroMemory(g_MdssSlots, sizeof(g_MdssSlots));
+@@ -4042,9 +4043,9 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
+     if (g_IntfTimingValid && g_IntfBootHtotal >= 600u && g_IntfBootHtotal <= 660u && g_IntfVtotal < 4250u) {
+         g_HwPanelHz = 144u;
+     } else if (g_IntfTimingValid && g_IntfVtotal >= 4250u) {
+-        g_HwPanelHz = 60u;
++        g_HwPanelHz = SHENG_BOOT_HZ;
+     } else {
+-        g_HwPanelHz = 60u;
++        g_HwPanelHz = SHENG_BOOT_HZ;
+     }
+     KeInitializeMutex(&g_MdssIovaLock, 0);
+     g_MdssIovaLockInit = TRUE;
+@@ -9658,12 +9659,18 @@ NTSTATUS DispQueryDeviceDescriptor(ULONG Uid, PDXGK_DEVICE_DESCRIPTOR Desc)
+     edid[66] = 70;   edid[67] = 151;  edid[68] = 0x00;
+     edid[69] = 0;    edid[70] = 0;    edid[71] = 0x1E;
+ 
++    if (PIPA_PORT) {  /* Xiaomi Pad 6: 1800x2880 @ 120 Hz, HBlank 40, VBlank 30, 642.53 MHz */
++        static const UCHAR dtd[18] = { 0xFD, 0xFA, 0x08, 0x28, 0x70, 0x40, 0x1E, 0xB0,
++                                       8, 8, (10 << 4) | 10, 0x00, 148, 236, 0x00, 0, 0, 0x1E };
++        RtlCopyMemory(&edid[54], dtd, sizeof(dtd));
++    }
++
+     /* Detailed Timing Descriptor 2 (bytes 72..89): unused */
+     edid[75] = 0x10;
+ 
+     /* Monitor Name Descriptor (bytes 90..107): "Xiaomi Mi 10" */
+     edid[93] = 0xFC;
+-    RtlCopyMemory(&edid[95], "Xiaomi Mi 10\n", 13);
++    RtlCopyMemory(&edid[95], PIPA_PORT ? "Xiaomi Pad 6\n" : "Xiaomi Mi 10\n", 13);
+ 
+     /* Unused descriptor 4 (bytes 108..125): dummy text */
+     edid[111] = 0x10;
+-- 
+2.43.0
+

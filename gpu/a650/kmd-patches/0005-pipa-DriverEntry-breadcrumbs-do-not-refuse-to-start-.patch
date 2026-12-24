@@ -1,0 +1,65 @@
+From ed5511715004dd8bdd2f0fcd74c7fee6969ca1ed Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 23:47:36 +0530
+Subject: [PATCH 5/9] pipa: DriverEntry breadcrumbs; do not refuse to start on
+ a failed registry flush
+
+---
+ kmd/src/ddi.c | 21 +++++++++++++++++++--
+ 1 file changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/kmd/src/ddi.c b/kmd/src/ddi.c
+index 614bd44..c120110 100644
+--- a/kmd/src/ddi.c
++++ b/kmd/src/ddi.c
+@@ -2683,6 +2683,18 @@ DRIVER_INITIALIZE DriverEntry;
+ /* pipa: one-shot boot guard.  Parameters\Armed = 1 lets this driver start once; the value is cleared
+  * and flushed before anything else, so a crash or hang cannot repeat on the next boot.  Parameters\
+  * Confirmed = 1 (set after a good boot) lets it start every time. */
++static VOID PipaNote(PUNICODE_STRING RegistryPath, PCWSTR Name, ULONG Value)
++{
++    WCHAR path[300];
++    UNICODE_STRING p;
++    p.Buffer = path; p.Length = 0; p.MaximumLength = sizeof(path) - sizeof(WCHAR);
++    RtlZeroMemory(path, sizeof(path));
++    if (RegistryPath->Length > p.MaximumLength) return;
++    RtlCopyUnicodeString(&p, RegistryPath);
++    if (!NT_SUCCESS(RtlAppendUnicodeToString(&p, L"\\Parameters"))) return;
++    (void)RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, path, Name, REG_DWORD, &Value, sizeof(Value));
++}
++
+ static BOOLEAN PipaStartAllowed(PUNICODE_STRING RegistryPath)
+ {
+     OBJECT_ATTRIBUTES oa; UNICODE_STRING sub, name; HANDLE svc = NULL, key = NULL;
+@@ -2700,8 +2712,11 @@ static BOOLEAN PipaStartAllowed(PUNICODE_STRING RegistryPath)
+         RtlInitUnicodeString(&name, L"Armed");
+         if (!ok && NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation, buf, sizeof(buf), &len)) &&
+             v->Type == REG_DWORD && *(ULONG *)v->Data == 1u &&
+-            NT_SUCCESS(ZwSetValueKey(key, &name, 0, REG_DWORD, &zero, sizeof(zero))) &&
+-            NT_SUCCESS(ZwFlushKey(key))) ok = TRUE;
++            NT_SUCCESS(ZwSetValueKey(key, &name, 0, REG_DWORD, &zero, sizeof(zero)))) {
++            /* the zero is in the hive; report a failed flush instead of refusing to start */
++            PipaNote(RegistryPath, L"DbgFlush", (ULONG)ZwFlushKey(key));
++            ok = TRUE;
++        }
+         ZwClose(key);
+     }
+     ZwClose(svc);
+@@ -2717,6 +2732,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
+         return STATUS_UNSUCCESSFUL;
+     }
+ 
++    if (PIPA_PORT) PipaNote(RegistryPath, L"DbgStage", 1u);
+     LogOpen();
+     LogPrint("==== Adreno 740 WDDM 2.7 KMD v2.19.14.2 (MPO3 scanout release) ====\n");
+     LogFlush();
+@@ -2812,5 +2828,6 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
+ 
+     st = DxgkInitialize(DriverObject, RegistryPath, &d);
+     LogPrint("DxgkInitialize -> %08x\n", st);
++    if (PIPA_PORT) { PipaNote(RegistryPath, L"DbgInit", (ULONG)st); LogFlush(); }
+     return st;
+ }
+-- 
+2.43.0
+

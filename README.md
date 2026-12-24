@@ -5,11 +5,11 @@ Bring-up notes, patches and tooling for running **Windows 11 Pro ARM64** on the
 [Project Silicium Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) UEFI and the
 [WOA-Project Kona BSP](https://github.com/WOA-Project/windows_silicon_qcom_kona).
 
-> ⚠️ Experimental. Usable as a desktop with touch, Wi-Fi, Bluetooth, a GPU-accelerated desktop, speakers and the front
-> camera (see below); sleep/power management is unfinished. Everything here can brick your device if misused.
+> ⚠️ Experimental. Usable as a desktop with touch, Wi-Fi, Bluetooth, GPU-accelerated Direct3D 11/12, speakers, sensors and the front
+> camera (see below); modern standby and fast charging are unfinished. Everything here can brick your device if misused.
 > Back up all partitions first. The current workflow never flashes anything; images are started with `fastboot boot`.
 
-## Status (2026-12-14)
+## Status (2026-12-24)
 | Area | State |
 |---|---|
 | Windows 11 Pro 22621 install + boot | ✅ unattended, boots to desktop |
@@ -23,10 +23,12 @@ Bring-up notes, patches and tooling for running **Windows 11 Pro ARM64** on the
 | Wi-Fi (QCA6390, PCIe) | ✅ needs `PCI0._CCA = 0`, the SMMU mapping in [`drivers/pipapwr`](drivers/pipapwr) and **pipa's own board data** (`bd_pipa255.elf` as `bdwlan.*`, [`scripts/windows/RUN_WIFI_BDF_PIPA.bat`](scripts/windows/RUN_WIFI_BDF_PIPA.bat)); the generic reference-board file breaks WPA and internet |
 | Bluetooth (QCA6390, UART) | ✅ own driver [`drivers/pipabt`](drivers/pipabt) (firmware download, in-band sleep) |
 | USB host | ⚠️ mouse/keyboard work when kernel debugging over USB is off; Type-C role switching unfinished |
-| **GPU (Adreno 650)** | 🚧 **desktop runs on the GPU** with a port of the WOA-AT-ELISH stack (bring-up service + WDDM KMD + Mesa zink/turnip D3D11 UMD; kept local, no licence). Smooth (46–59 fps on a busy desktop after fixing CPU and DDR clocks), 120 Hz, all four screen orientations; Quick Settings icons still wrong; apps other than DWM still draw on the CPU (Chromium on the GPU: in progress). See [`docs/GPU_ELISH_PORT.md`](docs/GPU_ELISH_PORT.md). The Qualcomm `qcdxkm8250` path stays stuck in the zap ([`docs/GPU_FINDINGS.md`](docs/GPU_FINDINGS.md)) |
+| **GPU (Adreno 650)** | ✅ Direct3D 11 for ARM64 and x64 apps, 🚧 Direct3D 12 (basic test only), H.264 decode in Edge, brightness, power-button sleep/wake. Source in [`gpu/a650/`](gpu/a650). No steady 120 fps yet (CPU scanout copy). The earlier elish-based stack stays local (no licence), see [`docs/GPU_ELISH_PORT.md`](docs/GPU_ELISH_PORT.md) |
 | **Speakers** (4× AW88261 via ADSP, TDM) | ✅ own driver [`drivers/pipa-audio`](drivers/pipa-audio), based on lgs3137's elish audio driver (BSD-2-Clause-Patent); right pair crackles above ~68 %, mic not done. See [`docs/AUDIO.md`](docs/AUDIO.md) |
-| **Front camera** (hi846) | ✅ own driver [`drivers/pipacam`](drivers/pipacam) + Windows 11 virtual camera "pipa front camera": works in browsers / Media Foundation apps; the Windows Camera app and Settings preview still need GPU video support. See [`docs/CAMERA.md`](docs/CAMERA.md) |
-| Rear camera, sensors, sleep/modern standby | ⏳ not started / not working |
+| **Front camera** (hi846) | ✅ own driver [`drivers/pipacam`](drivers/pipacam) + Windows 11 virtual camera "pipa front camera": works in browsers, Media Foundation apps, the Windows Camera app and Settings; a fix for the preview freezing after a few seconds is not yet confirmed by eye. See [`docs/CAMERA.md`](docs/CAMERA.md) |
+| Sensors (accelerometer/gyro, ambient light) | ✅ auto-rotate and auto-brightness, [`drivers/pipasensors`](drivers/pipasensors) |
+| CPU frequency scaling | ✅ own governor [`drivers/pipadvfs`](drivers/pipadvfs) |
+| Rear camera, fast charging, modern standby | ⏳ not started / not working |
 | **Ubuntu 26.04 dual boot** | ✅ GRUB menu on the ESP (no PC needed to switch), GPU-accelerated Linux, Wi-Fi, Bluetooth, speakers. See [`docs/LINUX_DUALBOOT.md`](docs/LINUX_DUALBOOT.md) |
 
 Details: [`docs/STATUS_LOG.md`](docs/STATUS_LOG.md) · PEP debugging: [`docs/PEP_FINDINGS.md`](docs/PEP_FINDINGS.md) · Plan: [`docs/ROADMAP.md`](docs/ROADMAP.md) · UEFI build: [`uefi/BUILD.md`](uefi/BUILD.md)

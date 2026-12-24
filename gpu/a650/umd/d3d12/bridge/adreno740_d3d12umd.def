@@ -1,0 +1,3 @@
+LIBRARY adreno740_d3d12umd
+EXPORTS
+    OpenAdapter12

@@ -1,0 +1,53 @@
+; Huawei MatePad 11 2021 (DBY-W09) SLPI / SSC Sensors Driver (dby-sensors.sys)
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %MfgName%
+DriverVer   = 12/19/2026,1.0.0.7
+CatalogFile = dby-sensors.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+dby-sensors.sys = 1
+
+[Manufacturer]
+%MfgName% = DbySns_Models,NTARM64
+
+[DbySns_Models.NTARM64]
+%DbySns.DeviceDesc% = DbySns_Install, ROOT\PIPASNS
+
+[DbySns_Install.NT]
+CopyFiles = DbySns_CopyFiles
+
+[DbySns_CopyFiles]
+dby-sensors.sys
+
+[DbySns_Install.NT.HW]
+AddReg = DbySns_VhfFilter
+
+[DbySns_VhfFilter]
+HKR,,LowerFilters,0x00010008,"vhf"
+
+[DbySns_Install.NT.Services]
+AddService = DbySensors, 0x00000002, DbySns_Service_Inst
+
+[DbySns_Service_Inst]
+DisplayName    = %DbySns.SvcDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\dby-sensors.sys
+
+[Strings]
+MfgName           = "pipa Windows Project (from hhdy dby-sensors)"
+DiskName          = "Huawei MatePad 11 Sensors Driver Disk"
+DbySns.DeviceDesc = "pipa SLPI Sensor Hub"
+DbySns.SvcDesc    = "pipa SLPI Sensor Hub Driver"

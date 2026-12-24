@@ -1,0 +1,132 @@
+From 93ef88393cbefceb56bf0417fd4a75c5e231b5b3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 18:49:47 +0530
+Subject: [PATCH 9/9] pipa: start the CPU scanout copy just after the panel
+ begins a frame; copy in interleaved bands (1.0.0.105)
+
+---
+ kmd/Adreno650.inf |  2 +-
+ kmd/src/disp.c    | 70 +++++++++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 69 insertions(+), 3 deletions(-)
+
+diff --git a/kmd/Adreno650.inf b/kmd/Adreno650.inf
+index 254695e..7d058a8 100644
+--- a/kmd/Adreno650.inf
++++ b/kmd/Adreno650.inf
+@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
+ Class=Display
+ ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
+ Provider=%Provider%
+-DriverVer=12/24/2026,1.0.0.104
++DriverVer=12/24/2026,1.0.0.105
+ CatalogFile=Adreno650.cat
+ PnpLockdown=1
+ 
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index 6de5cde..32d09d2 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -4822,6 +4822,61 @@ static VOID CopyRowBurst64(PUCHAR Dst, const UCHAR *Src, SIZE_T Bytes)
+     }
+ }
+ 
++#if PIPA_PORT
++/* pipa: the CPU copies into the buffer that is being scanned out.  A copy takes ~10 ms and a 120 Hz
++ * frame 8.3 ms, so start it just after scanout has begun a frame: the beam stays ahead of the writer
++ * for the whole copy (no tear line), at the price of one copy per two refreshes. */
++static PEX_TIMER g_PipaSyncTimer;
++static volatile UCHAR *g_PipaIntf1;              /* SM8250 MDSS INTF_1 (DSI0), 0x0AE6B800 */
++static BOOLEAN   g_PipaSyncBroken;
++
++static VOID DispPipaWaitScanStart(VOID)
++{
++    static ULONG logged;
++    ULONG prev, cur, maxLine = 0u, i;
++    BOOLEAN wrapped = FALSE;
++
++    if (g_PipaSyncBroken || KeGetCurrentIrql() > APC_LEVEL || g_DisplayBlank) {
++        return;
++    }
++    if (g_PipaIntf1 == NULL) {
++        PHYSICAL_ADDRESS pa;
++        if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
++            return;
++        }
++        pa.QuadPart = SM8250_MDSS_BASE_PA + 0x6B800ULL;
++        g_PipaIntf1 = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
++        if (g_PipaIntf1 == NULL) {
++            return;
++        }
++    }
++    if (g_PipaSyncTimer == NULL) {
++        g_PipaSyncTimer = ExAllocateTimer(NULL, NULL, EX_TIMER_HIGH_RESOLUTION);
++        if (g_PipaSyncTimer == NULL) {
++            return;
++        }
++    }
++    prev = MmioR32(g_PipaIntf1, DPU_INTF_LINE_COUNT_REG) & 0xFFFFu;
++    for (i = 0u; i < 50u; i++) {                    /* 50 x 0.5 ms: more than two frames */
++        (VOID)ExSetTimer(g_PipaSyncTimer, -5000LL, 0, NULL);
++        (VOID)KeWaitForSingleObject(g_PipaSyncTimer, Executive, KernelMode, FALSE, NULL);
++        cur = MmioR32(g_PipaIntf1, DPU_INTF_LINE_COUNT_REG) & 0xFFFFu;
++        if (cur < prev) wrapped = TRUE;
++        if (cur > maxLine) maxLine = cur;
++        prev = cur;
++        if (wrapped && cur >= 60u) {
++            if (logged < 4u) { logged++; LogPrint("pipa: copy synced to scanout, line=%u max=%u waits=%u\n", cur, maxLine, i + 1u); }
++            return;
++        }
++        if (g_DisplayBlank) {
++            return;
++        }
++    }
++    g_PipaSyncBroken = TRUE;                        /* counter not moving: never stall every frame */
++    LogPrint("pipa: scanout line counter unusable (line=%u), copy sync off\n", prev);
++}
++#endif
++
+ static VOID DispScanParWorker(PVOID Ctx)
+ {
+     UNREFERENCED_PARAMETER(Ctx);
+@@ -4842,6 +4897,9 @@ static VOID DispScanParWorker(PVOID Ctx)
+         ULONG r0 = g_ScanParStartRow;
+         ULONG r1 = g_ScanParEndRow;
+         for (ULONG r = r0; r < r1; r++) {
++            if (PIPA_PORT && ((r >> 4) & 1u) == 0u) {
++                continue;               /* pipa: odd 16-row bands; the caller copies the even ones */
++            }
+             CopyRowBurst64(dstBase + (SIZE_T)r * dstPitch,
+                            srcBase + (SIZE_T)r * srcPitch,
+                            rowBytes);
+@@ -6482,6 +6540,11 @@ static ULONG DispPanelScanoutLocked(VOID)
+                             g_LastScanRgba = isRgba;
+                         }
+                         g_ShadowDirty = canStage ? TRUE : FALSE;
++#if PIPA_PORT
++                        if (!writeToStage && swRot == 0u) {
++                            DispPipaWaitScanStart();
++                        }
++#endif
+                         t0 = KeQueryPerformanceCounter(&freq);
+                         if (swRot != 0u) {
+                             dirtyRows = a740_rot_blit_32x32_ex(
+@@ -6500,11 +6563,14 @@ static ULONG DispPanelScanoutLocked(VOID)
+                                 g_ScanParDstPitch = g_PostInfo.Pitch;
+                                 g_ScanParSrcPitch = srcPitch;
+                                 g_ScanParRowBytes = rowBytes;
+-                                g_ScanParStartRow = mid;
++                                g_ScanParStartRow = PIPA_PORT ? 0u : mid;
+                                 g_ScanParEndRow = copyH;
+                                 KeMemoryBarrier();
+                                 KeSetEvent(&g_ScanParKick, IO_NO_INCREMENT, FALSE);
+-                                for (row = 0; row < mid; row++) {
++                                for (row = 0; row < (PIPA_PORT ? copyH : mid); row++) {
++                                    if (PIPA_PORT && ((row >> 4) & 1u) != 0u) {
++                                        continue;
++                                    }
+                                     CopyRowBurst64(dstFb + (SIZE_T)row * g_PostInfo.Pitch,
+                                                    src + (SIZE_T)row * srcPitch,
+                                                    rowBytes);
+-- 
+2.43.0
+

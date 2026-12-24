@@ -1,0 +1,53 @@
+From 99ca374cf876b627fd0163b3cdb9bd4843077963 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 17:57:09 +0530
+Subject: [PATCH 8/9] pipa: offer only the 120 Hz panel mode (was Mi 10's
+ 90/60); not yet tested on the tablet
+
+---
+ kmd/src/disp.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index 135306c..6de5cde 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -8957,7 +8957,7 @@ static NTSTATUS AddTargetModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
+     const DXGK_VIDPNTARGETMODESET_INTERFACE *setIf = NULL;
+     const D3DKMDT_VIDPN_TARGET_MODE *pinned = NULL;
+     NTSTATUS st;
+-    static const UINT kHz[2] = { 90u, 60u };
++    static const UINT kHz[2] = { PIPA_PORT ? 120u : 90u, 60u };   /* pipa: 120 Hz only */
+     ULONG i;
+ 
+     st = VidPnIf->pfnAcquireTargetModeSet(VidPn, TgtId, &hSet, &setIf);
+@@ -9016,7 +9016,7 @@ static NTSTATUS AddTargetModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
+             added++;
+         }
+     } else {
+-        for (i = 0; i < 2; i++) {
++        for (i = 0; i < (PIPA_PORT ? 1 : 2); i++) {
+             D3DKMDT_VIDPN_TARGET_MODE *m = NULL;
+             st = setIf->pfnCreateNewModeInfo(hSet, &m);
+             if (!NT_SUCCESS(st) || m == NULL) {
+@@ -9482,7 +9482,7 @@ NTSTATUS DispRecommendFunctionalVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_REC
+ NTSTATUS DispRecommendMonitorModes(const DXGKARG_RECOMMENDMONITORMODES *A)
+ {
+     const DXGK_MONITORSOURCEMODESET_INTERFACE *ifm;
+-    static const UINT kHz[2] = { 90u, 60u };
++    static const UINT kHz[2] = { PIPA_PORT ? 120u : 90u, 60u };   /* pipa: 120 Hz only */
+     ULONG i;
+     NTSTATUS st;
+ 
+@@ -9521,7 +9521,7 @@ NTSTATUS DispRecommendMonitorModes(const DXGKARG_RECOMMENDMONITORMODES *A)
+         }
+         return STATUS_SUCCESS;
+     }
+-    for (i = 0; i < 2; i++) {
++    for (i = 0; i < (PIPA_PORT ? 1 : 2); i++) {
+         D3DKMDT_MONITOR_SOURCE_MODE *m = NULL;
+         st = ifm->pfnCreateNewModeInfo(A->hMonitorSourceModeSet, &m);
+         if (!NT_SUCCESS(st) || m == NULL) {
+-- 
+2.43.0
+

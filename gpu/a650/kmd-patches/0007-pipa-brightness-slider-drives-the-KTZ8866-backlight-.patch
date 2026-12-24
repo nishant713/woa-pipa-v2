@@ -1,0 +1,75 @@
+From d9e18980764b7e8b13cd803494acf23e4a44863c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 16:26:30 +0530
+Subject: [PATCH 7/9] pipa: brightness slider drives the KTZ8866 backlight
+ driver
+
+---
+ kmd/Adreno650.inf |  2 +-
+ kmd/src/disp.c    | 30 ++++++++++++++++++++++++++++++
+ 2 files changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/kmd/Adreno650.inf b/kmd/Adreno650.inf
+index b42759e..254695e 100644
+--- a/kmd/Adreno650.inf
++++ b/kmd/Adreno650.inf
+@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
+ Class=Display
+ ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
+ Provider=%Provider%
+-DriverVer=12/22/2026,1.0.0.3
++DriverVer=12/24/2026,1.0.0.104
+ CatalogFile=Adreno650.cat
+ PnpLockdown=1
+ 
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index c3ab1e6..135306c 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -9797,6 +9797,33 @@ static NTSTATUS DispGetPossibleBrightness(PVOID Context, ULONG BufferSize, PUCHA
+     return STATUS_SUCCESS;
+ }
+ 
++#if PIPA_PORT
++/* pipa: the LCD backlight is a KTZ8866 on I2C with its own driver, not DSI DCS 0x51.  That driver
++ * listens on \Callback\PipaDisplayPower: Argument1 = level 8..2047, Argument2 = 4. */
++static PCALLBACK_OBJECT g_PipaBacklightCb;
++
++static VOID DispPipaBacklight(ULONG Pct)
++{
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
++        return;
++    }
++    if (g_PipaBacklightCb == NULL) {
++        UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Callback\\PipaDisplayPower");
++        OBJECT_ATTRIBUTES oa;
++        PCALLBACK_OBJECT cb = NULL;
++        InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
++        if (!NT_SUCCESS(ExCreateCallback(&cb, &oa, TRUE, TRUE))) {
++            return;
++        }
++        if (InterlockedCompareExchangePointer((PVOID volatile *)&g_PipaBacklightCb, cb, NULL) != NULL) {
++            ObDereferenceObject(cb);
++        }
++    }
++    ExNotifyCallback(g_PipaBacklightCb, (PVOID)(ULONG_PTR)(8u + (2039u * Pct * Pct) / 10000u),
++                     (PVOID)(ULONG_PTR)4u);
++}
++#endif
++
+ static NTSTATUS DispSetBrightness(PVOID Context, UCHAR Brightness)
+ {
+     static ULONG sbLog = 0;
+@@ -9808,6 +9835,9 @@ static NTSTATUS DispSetBrightness(PVOID Context, UCHAR Brightness)
+     }
+     InterlockedExchange(&g_BrightnessPct, (LONG)Brightness);
+     dbv = g_PctToDbv[Brightness];
++#if PIPA_PORT
++    DispPipaBacklight(Brightness);      /* ktz8866 keeps the level while the screen is off */
++#endif
+     if (++sbLog <= 64u) {
+         LogPrint("disp: SetBrightness pct=%u -> dbv=0x%03x\n", (ULONG)Brightness, dbv);
+     }
+-- 
+2.43.0
+
