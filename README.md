@@ -6,10 +6,10 @@ Bring-up notes, patches and tooling for running **Windows 11 Pro ARM64** on the
 [WOA-Project Kona BSP](https://github.com/WOA-Project/windows_silicon_qcom_kona).
 
 > ⚠️ Experimental. Usable as a desktop with touch, Wi-Fi, Bluetooth, GPU-accelerated Direct3D 11/12, speakers, sensors and the front
-> camera (see below); modern standby and fast charging are unfinished. Everything here can brick your device if misused.
+> camera (see below); modern standby works but drains too much, and fast charging is unfinished. Everything here can brick your device if misused.
 > Back up all partitions first. The current workflow never flashes anything; images are started with `fastboot boot`.
 
-## Status (2026-12-24)
+## Status (2026-12-28)
 | Area | State |
 |---|---|
 | Windows 11 Pro 22621 install + boot | ✅ unattended, boots to desktop |
@@ -20,8 +20,8 @@ Bring-up notes, patches and tooling for running **Windows 11 Pro ARM64** on the
 | Touch (Novatek NT36532 over SPI) | ✅ own driver [`drivers/nt36532spi`](drivers/nt36532spi), multi-touch. ⚠️ Keep the GPU driver disabled: its display start resets this TDDI chip (see STATUS_LOG 2026-12-06) |
 | Backlight (KTZ8866) | ✅ own driver [`drivers/ktz8866`](drivers/ktz8866) |
 | Battery gauge | ✅ own driver [`drivers/pipabatt`](drivers/pipabatt); charging behaviour not fully verified |
-| Wi-Fi (QCA6390, PCIe) | ✅ needs `PCI0._CCA = 0`, the SMMU mapping in [`drivers/pipapwr`](drivers/pipapwr) and **pipa's own board data** (`bd_pipa255.elf` as `bdwlan.*`, [`scripts/windows/RUN_WIFI_BDF_PIPA.bat`](scripts/windows/RUN_WIFI_BDF_PIPA.bat)); the generic reference-board file breaks WPA and internet |
-| Bluetooth (QCA6390, UART) | ✅ own driver [`drivers/pipabt`](drivers/pipabt) (firmware download, in-band sleep) |
+| Wi-Fi (QCA6390, PCIe) | ✅ needs `PCI0._CCA = 0`, the SMMU mapping in [`drivers/pipapwr`](drivers/pipapwr) and **pipa's own board data** (`bd_pipa255.elf` as `bdwlan.*`, [`scripts/windows/RUN_WIFI_BDF_PIPA.bat`](scripts/windows/RUN_WIFI_BDF_PIPA.bat)); the generic reference-board file breaks WPA and internet. Random "code 10" starts: cause found and fix tested, not yet in the UEFI, see [`docs/WIFI_BLUETOOTH.md`](docs/WIFI_BLUETOOTH.md) |
+| Bluetooth (QCA6390, UART) | ✅ own driver [`drivers/pipabt`](drivers/pipabt) (firmware download, in-band sleep). **Range fixed on 28 Dec**: the antenna switch supply L16A was off, see [`docs/WIFI_BLUETOOTH.md`](docs/WIFI_BLUETOOTH.md) |
 | USB host | ⚠️ mouse/keyboard work when kernel debugging over USB is off; Type-C role switching unfinished |
 | **GPU (Adreno 650)** | ✅ Direct3D 11 for ARM64 and x64 apps, 🚧 Direct3D 12 (basic test only), H.264 decode in Edge, brightness, power-button sleep/wake. Source in [`gpu/a650/`](gpu/a650). GPU does the screen copy; desktop scrolling runs close to 120 fps, some window opens still drop frames. The earlier elish-based stack stays local (no licence), see [`docs/GPU_ELISH_PORT.md`](docs/GPU_ELISH_PORT.md) |
 | **Speakers** (4× AW88261 via ADSP, TDM) | ✅ own driver [`drivers/pipa-audio`](drivers/pipa-audio), based on lgs3137's elish audio driver (BSD-2-Clause-Patent); right pair crackles above ~68 %, mic not done. See [`docs/AUDIO.md`](docs/AUDIO.md) |
@@ -29,7 +29,8 @@ Bring-up notes, patches and tooling for running **Windows 11 Pro ARM64** on the
 | Sensors (accelerometer/gyro, ambient light) | ✅ auto-rotate and auto-brightness, [`drivers/pipasensors`](drivers/pipasensors) |
 | CPU frequency scaling | ✅ own governor [`drivers/pipadvfs`](drivers/pipadvfs) |
 | USB charging (5 V) | ✅ own driver [`drivers/pipachg`](drivers/pipachg): raises the PM8150B input limit from the 500 mA default to what the source advertises (max 2 A). Tested on one laptop USB-C port only |
-| Rear camera, fast charging (USB-PD / charge pump), modern standby | ⏳ not started / not working |
+| Modern standby | 🚧 sleeps and wakes with real CPU cluster sleep (opt-in), still about 0.55-0.6 W. See [`docs/STANDBY.md`](docs/STANDBY.md) |
+| Rear camera, fast charging (USB-PD / charge pump) | ⏳ not started |
 | **Ubuntu 26.04 dual boot** | ✅ GRUB menu on the ESP (no PC needed to switch), GPU-accelerated Linux, Wi-Fi, Bluetooth, speakers. See [`docs/LINUX_DUALBOOT.md`](docs/LINUX_DUALBOOT.md) |
 
 Details: [`docs/STATUS_LOG.md`](docs/STATUS_LOG.md) · PEP debugging: [`docs/PEP_FINDINGS.md`](docs/PEP_FINDINGS.md) · Plan: [`docs/ROADMAP.md`](docs/ROADMAP.md) · UEFI build: [`uefi/BUILD.md`](uefi/BUILD.md)
@@ -59,6 +60,8 @@ Binary patches to Qualcomm drivers are kept **local only** (not redistributable)
 | `qpep/` | Build scripts for the PEP on the Windows PC |
 | `linux/` | Ubuntu side: GRUB boot menu config, UCM audio profile, WirePlumber rule, read-only register dump tools, 26.04 build script |
 | `drivers/` | Own drivers: touch, backlight, battery, Bluetooth, power/SMMU helper (`pipapwr`), GPU power helper (`pipagpu`), speakers (`pipa-audio`), front camera + virtual camera (`pipacam`) |
+| `tools/hw/` | Small test drivers for clocks, rails, sleep states, PCIe and the Wi-Fi/Bluetooth chip |
+| `uefi/qtimer/` | Scripts that add an always-on timer entry (CSRT) to a Mu image |
 | `tools/gpu_probe/` | D3D11 / ANGLE / Electron probes used to debug apps on the GPU |
 | `debug/windbg/` | WinDbg scripts from the early qcpep debugging (see PEP_FINDINGS) |
 | `debug/*.py` | capstone helpers used to disassemble qcpep8250.sys |

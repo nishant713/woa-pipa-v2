@@ -1,0 +1,51 @@
+From 68bb3ddd57caa0508420f9cc95865a03b8864f33 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 13:24:14 +0530
+Subject: [PATCH 21/21] 1.0.0.119: GPU governor sleeps (1 s) while the GPU is
+ off in standby
+
+---
+ kmd/src/hw.c | 20 +++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/kmd/src/hw.c b/kmd/src/hw.c
+index bd41720..754e6aa 100644
+--- a/kmd/src/hw.c
++++ b/kmd/src/hw.c
+@@ -4632,6 +4632,7 @@ BOOLEAN HwStart(VOID)
+     if (ok && wake) {
+         MsmRemapAllBos();
+         InterlockedExchange(&g_PipaAsleep, 0);
++        if (g_DcvsStopInit) KeSetEvent(&g_DcvsWakeEvent, IO_NO_INCREMENT, FALSE); /* resume frequency scaling at once */
+         InterlockedExchange(&g_CurrentFState, 0);
+         HwWakeFenceWaiters(TRUE);
+         LogPrint("hw: pipa GPU awake\n");
+@@ -5694,7 +5695,24 @@ static VOID HwSm8250AutoFreqThread(PVOID Context)
+     LARGE_INTEGER wait30ms;
+     wait30ms.QuadPart = -300000LL; /* 30 ms */
+ 
+-    while (KeWaitForSingleObject(&g_DcvsStopEvent, Executive, KernelMode, FALSE, &wait30ms) == STATUS_TIMEOUT) {
++    LARGE_INTEGER wait1s;
++    PVOID waits[2] = { &g_DcvsStopEvent, &g_DcvsWakeEvent };
++    wait1s.QuadPart = -10000000LL;
++
++    for (;;) {
++        /* pipa: GPU off in standby: nothing to scale, so do not wake the CPUs 30 times a second */
++        BOOLEAN asleep = (InterlockedCompareExchange(&g_PipaAsleep, 0, 0) != 0);
++        if (KeWaitForMultipleObjects(2, waits, WaitAny, Executive, KernelMode, FALSE,
++                                     asleep ? &wait1s : &wait30ms, NULL) == STATUS_WAIT_0) break;
++        if (InterlockedCompareExchange(&g_PipaAsleep, 0, 0) != 0) {
++            havePrevPerf = FALSE;
++            continue;
++        }
++        if (asleep) { /* restart the busy measurement after the gap */
++            prevGpuQpc = KeQueryPerformanceCounter(NULL).QuadPart;
++            prevGpuBusy = HwReadGpuBusyCycles();
++            continue;
++        }
+         tick++;
+ 
+         /* 1. CPU Auto-Frequency (3 SM8250 EPSS clusters, 30 ms schedutil-style) */
+-- 
+2.43.0
+

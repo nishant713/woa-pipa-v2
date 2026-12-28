@@ -19,3 +19,9 @@ ported from [SharkyWoA](https://github.com/SharkyWoA)'s Adreno 740 stack. AGPL-3
 - The GPU copies each frame to the panel (~3.5 ms; CPU fallback ~10 ms). Since 1.0.0.109 the software vsync follows the measured panel period: desktop compositing measures 119 fps idle and 118-119 scrolling; Start menu and Settings opening still drop a few frames (DwmFlush sampling, single run). `GpuScanCopy=0` (DWORD, `HKLM\SYSTEM\CurrentControlSet\Services\Adreno650\Parameters`) turns the GPU copy off.
 - No 32-bit (x86) UMD; D3D9 / OpenGL / Vulkan for applications are not set up.
 - Firmware comes from your own device and is not included.
+
+## Standby changes (1.0.0.110 - 1.0.0.119, patches 0012-0021)
+Registry values under `HKLM\SYSTEM\CurrentControlSet\Services\Adreno650\Parameters`; anything not mentioned defaults to 0.
+- `ScreenOffStopsScanout`, `ScreenOffGpuOff`: stop the scanout and put the GPU to sleep while the screen is off; the GPU sleeps again after 2 s idle.
+- `ScreenOffGatesDsiClocks`, `ScreenOffPanelSleep`: optional. `ScreenOffGatesMdpClocks`: leave it at 0 (no saving, and the one wake attempt with it failed).
+- Standby log in `C:\Windows\pipa-standby.log` (clocks, power domains, AOSS sleep counters).

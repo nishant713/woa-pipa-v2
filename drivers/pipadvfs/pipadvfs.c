@@ -17,7 +17,7 @@
 // MHz and busy % per domain and the number of frequency changes.
 #include <ntddk.h>
 
-#define DVFS_VERSION    0x0001u
+#define DVFS_VERSION    0x0002u
 #define LOG_SIZE        32768u
 #define XO_KHZ          19200u
 #define LUT_MAX         40u
@@ -260,6 +260,26 @@ static VOID LoadLimits(VOID)
     }
 }
 
+// Screen off: look once a second instead of every 40 ms, so the governor does not keep the CPUs awake.
+// {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE: 0 off, 1 on, 2 dimmed
+static const GUID g_displayGuid = { 0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 } };
+static KEVENT g_displayOn;
+static volatile LONG g_screenOff;
+static PVOID g_displayHandle;
+static POWER_SETTING_CALLBACK DisplayChanged;
+static NTSTATUS DisplayChanged(LPCGUID guid, PVOID value, ULONG length, PVOID context)
+{
+    UNREFERENCED_PARAMETER(guid);
+    UNREFERENCED_PARAMETER(context);
+    if (value != NULL && length >= sizeof(ULONG)) {
+        InterlockedExchange(&g_screenOff, *(ULONG UNALIGNED *)value == 0);
+        if (*(ULONG UNALIGNED *)value != 0) {
+            KeSetEvent(&g_displayOn, IO_NO_INCREMENT, FALSE);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 static VOID Governor(PVOID context)
 {
     static SPPI prev[NCPU], now[NCPU];
@@ -282,7 +302,7 @@ static VOID Governor(PVOID context)
         ULONG64 t = KeQueryInterruptTime();
         ULONG busy[NCPU];
 
-        if (t - lastParams >= 20000000ull) {        // 2 s
+        if (t - lastParams >= (g_screenOff ? 300000000ull : 20000000ull)) {        // 2 s
             ULONG m = ParamRead(L"Mode", 0);
 
             lastParams = t;
@@ -306,8 +326,18 @@ static VOID Governor(PVOID context)
                 }
             }
         }
-        wait.QuadPart = -(LONGLONG)period * 10000ll;
-        KeDelayExecutionThread(KernelMode, FALSE, &wait);
+        if (g_screenOff && mode == 0) {
+            for (i = 0; i < NDOM; i++) {            // the last interval may have left them high
+                if (g_dom[i].lutCnt != 0) {
+                    SetIdx(&g_dom[i], g_dom[i].minIdx, FALSE);
+                }
+            }
+            wait.QuadPart = -10000000ll;            // 1 s, or the screen comes back
+            KeWaitForSingleObject(&g_displayOn, Executive, KernelMode, FALSE, &wait);
+        } else {
+            wait.QuadPart = -(LONGLONG)period * 10000ll;
+            KeDelayExecutionThread(KernelMode, FALSE, &wait);
+        }
         if (!NT_SUCCESS(ZwQuerySystemInformation(SystemProcessorPerformanceInformation, now, ncpu * sizeof(SPPI), &len))) {
             continue;
         }
@@ -379,7 +409,7 @@ static VOID Governor(PVOID context)
                 }
             }
         }
-        if (t - lastStats >= 100000000ull) {        // 10 s window
+        if (t - lastStats >= (g_screenOff ? 6000000000ull : 100000000ull)) {        // 10 s window, 10 min in standby
             lastStats = t;
             for (i = 0; i < NDOM; i++) {
                 DOMAIN *d = &g_dom[i];
@@ -394,7 +424,7 @@ static VOID Governor(PVOID context)
                 d->sumKhz = d->sumBusy = d->samples = d->changes = 0;
             }
         }
-        if (t - lastFile >= 100000000ull) {
+        if (t - lastFile >= (g_screenOff ? 6000000000ull : 100000000ull)) {
             lastFile = t;
             WriteLogFile();
         }
@@ -420,6 +450,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     if (ok == 0) {
         return STATUS_UNSUCCESSFUL;
     }
+    KeInitializeEvent(&g_displayOn, SynchronizationEvent, FALSE);
+    (VOID)PoRegisterPowerSettingCallback(NULL, &g_displayGuid, DisplayChanged, NULL, &g_displayHandle);
     if (NT_SUCCESS(PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL, NULL, Governor, NULL))) {
         ZwClose(thread);
     }

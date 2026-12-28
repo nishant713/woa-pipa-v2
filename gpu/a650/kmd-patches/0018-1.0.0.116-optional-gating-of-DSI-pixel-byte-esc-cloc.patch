@@ -1,0 +1,142 @@
+From 3c4fee84086fac294606b0078fc7e686759fb81b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 08:51:44 +0530
+Subject: [PATCH 18/21] 1.0.0.116: optional gating of DSI pixel/byte/esc clocks
+ in standby (ScreenOffGatesDsiClocks, default 0)
+
+---
+ kmd/src/disp.c | 63 ++++++++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 56 insertions(+), 7 deletions(-)
+
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index f9eada2..ebad588 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -573,6 +573,7 @@ static ULONG                    g_Tgt0LastScaledSrcH = 0u;
+ 
+ static VOID DispExitLowPower(VOID);
+ static VOID DispPipaScanout(BOOLEAN On);
++static VOID DispPipaDsiClocksOn(VOID);
+ static VOID DispEnterLowPower(VOID);
+ 
+ /* Mainline Linux ktz8866.c BACKLIGHT_SCALE_LINEAR mapping (100..2047):
+@@ -2376,6 +2377,7 @@ static LONG            g_UmiDsiLockInit = 0;
+ 
+ static BOOLEAN UmiDsiSendPacketLocked(const UCHAR *Pkt, ULONG Len)
+ {
++    DispPipaDsiClocksOn();
+     if (PIPA_PORT) return FALSE;   /* Mi 10 AMOLED DCS; pipa uses the KTZ8866 backlight */
+     if (g_UmiDsi0 == NULL) {
+         PHYSICAL_ADDRESS pa;
+@@ -7910,25 +7912,69 @@ static volatile UCHAR *g_PipaIntfCtl[2];          /* INTF_1 0x0AE6B800 (master),
+ static ULONG           g_PipaIntfSaved[2];
+ static volatile LONG   g_PipaScanoutStopped;
+ 
+-static BOOLEAN DispPipaScanoutAllowed(VOID)
++static ULONG DispPipaParameter(PCWSTR Name, ULONG Default)
+ {
+     UNICODE_STRING keyPath, valName;
+     OBJECT_ATTRIBUTES oa;
+     HANDLE hKey = NULL;
+     UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+     ULONG retLen = 0u;
+-    BOOLEAN on = TRUE;
++    ULONG value = Default;
+ 
+     RtlInitUnicodeString(&keyPath, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\Adreno650\\Parameters");
+     InitializeObjectAttributes(&oa, &keyPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+-    if (!NT_SUCCESS(ZwOpenKey(&hKey, KEY_READ, &oa)) || hKey == NULL) return on;
+-    RtlInitUnicodeString(&valName, L"ScreenOffStopsScanout");
++    if (!NT_SUCCESS(ZwOpenKey(&hKey, KEY_READ, &oa)) || hKey == NULL) return value;
++    RtlInitUnicodeString(&valName, Name);
+     if (NT_SUCCESS(ZwQueryValueKey(hKey, &valName, KeyValuePartialInformation, buf, sizeof(buf), &retLen))) {
+         KEY_VALUE_PARTIAL_INFORMATION *kv = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
+-        if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG)) on = (BOOLEAN)(*(ULONG *)kv->Data != 0u);
++        if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG)) value = *(ULONG *)kv->Data;
+     }
+     ZwClose(hKey);
+-    return on;
++    return value;
++}
++
++/* pipa 1.0.0.116: with the video signal stopped, also gate the DSI pixel, byte and escape clock
++ * branches.  Parameters\ScreenOffGatesDsiClocks = 1 turns it on (default 0, read at every screen off).
++ * Ungated before the timing engines restart and before any DSI command. */
++static volatile UCHAR *g_PipaDispcc;
++static volatile LONG   g_PipaDsiGated;            /* bit i: we switched g_PipaDsiCbcr[i] off */
++static const ULONG     g_PipaDsiCbcr[8] = { 0x2004u, 0x2008u, 0x202Cu, 0x2034u, 0x2028u, 0x2030u, 0x2038u, 0x203Cu };
++
++static VOID DispPipaDsiClocksOn(VOID)
++{
++    LONG mask = InterlockedExchange(&g_PipaDsiGated, 0);
++    ULONG i, n, v;
++    if (mask == 0 || g_PipaDispcc == NULL) return;
++    for (i = 8u; i-- > 0u;) {
++        if ((mask & (1 << i)) == 0) continue;
++        v = READ_REGISTER_ULONG((volatile ULONG *)(g_PipaDispcc + g_PipaDsiCbcr[i]));
++        WRITE_REGISTER_ULONG((volatile ULONG *)(g_PipaDispcc + g_PipaDsiCbcr[i]), v | 1u);
++        for (n = 0u; n < 200u; n++) {
++            if ((READ_REGISTER_ULONG((volatile ULONG *)(g_PipaDispcc + g_PipaDsiCbcr[i])) & 0x80000000u) == 0u) break;
++            KeStallExecutionProcessor(1u);
++        }
++    }
++}
++
++static VOID DispPipaDsiClocksOff(VOID)
++{
++    ULONG i, v;
++    LONG mask = 0;
++    if (DispPipaParameter(L"ScreenOffGatesDsiClocks", 0u) == 0u) return;
++    if (g_PipaDispcc == NULL) {
++        PHYSICAL_ADDRESS pa;
++        pa.QuadPart = SHENG_PA_DISP_CC;
++        g_PipaDispcc = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x3000u, PAGE_READWRITE | PAGE_NOCACHE);
++        if (g_PipaDispcc == NULL) return;
++    }
++    for (i = 0u; i < 8u; i++) {
++        v = READ_REGISTER_ULONG((volatile ULONG *)(g_PipaDispcc + g_PipaDsiCbcr[i]));
++        if ((v & 1u) == 0u) continue;
++        mask |= 1 << i;
++        WRITE_REGISTER_ULONG((volatile ULONG *)(g_PipaDispcc + g_PipaDsiCbcr[i]), v & ~1u);
++    }
++    InterlockedExchange(&g_PipaDsiGated, mask);
++    LogPrint("pipa: DSI clocks gated, mask=0x%x\n", (ULONG)mask);
+ }
+ 
+ static VOID DispPipaScanout(BOOLEAN On)
+@@ -7940,6 +7986,7 @@ static VOID DispPipaScanout(BOOLEAN On)
+     if (!PIPA_PORT) return;
+     if (On) {
+         if (InterlockedExchange(&g_PipaScanoutStopped, 0) == 0) return;
++        DispPipaDsiClocksOn();
+         for (i = 2u; i-- > 0u;) {                    /* slave first, then master */
+             if ((g_PipaIntfSaved[i] & 1u) != 0u) MmioW32(g_PipaIntfCtl[i], DPU_INTF_TIMING_EN, g_PipaIntfSaved[i]);
+         }
+@@ -7950,7 +7997,7 @@ static VOID DispPipaScanout(BOOLEAN On)
+         }
+         return;
+     }
+-    if (KeGetCurrentIrql() != PASSIVE_LEVEL || g_PipaScanoutStopped != 0 || !DispPipaScanoutAllowed()) return;
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || g_PipaScanoutStopped != 0 || DispPipaParameter(L"ScreenOffStopsScanout", 1u) == 0u) return;
+     for (i = 0u; i < 2u; i++) {
+         if (g_PipaIntfCtl[i] == NULL) {
+             PHYSICAL_ADDRESS pa;
+@@ -7971,6 +8018,7 @@ static VOID DispPipaScanout(BOOLEAN On)
+     KeDelayExecutionThread(KernelMode, FALSE, &wait);
+     LogPrint("pipa: scanout stopped, INTF1 en=0x%x INTF2 en=0x%x line=%u\n", g_PipaIntfSaved[0],
+              g_PipaIntfSaved[1], MmioR32(g_PipaIntfCtl[0], DPU_INTF_LINE_COUNT_REG));
++    DispPipaDsiClocksOff();
+ }
+ 
+ static VOID DispEnterLowPower(VOID)
+@@ -8550,6 +8598,7 @@ static VOID DispWaitActiveLine(ULONG MinLine, ULONG MaxLine)
+ static BOOLEAN DispDsiSendBroadcastHsDcs(volatile UCHAR *Dsi0, volatile UCHAR *Dsi1,
+                                          const ULONG *Pkt, ULONG DwordCount, ULONG SchedLine)
+ {
++    DispPipaDsiClocksOn();
+     volatile UCHAR *ctrls[2] = { Dsi1, Dsi0 }; /* slave first, master second */
+     ULONG origInt0, origInt1, origTrig0, origTrig1;
+     ULONG byteLen = DwordCount * 4u;
+-- 
+2.43.0
+

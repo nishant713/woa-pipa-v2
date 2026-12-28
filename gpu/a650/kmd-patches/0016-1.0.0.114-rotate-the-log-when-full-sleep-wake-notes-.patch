@@ -1,0 +1,189 @@
+From 84830fc6fa9a26839cab2313a6099c9ad74f1733 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 18:29:32 +0530
+Subject: [PATCH 16/21] 1.0.0.114: rotate the log when full; sleep/wake notes
+ in pipa-standby.log; cold retry if wake fails
+
+---
+ kmd/src/hw.c           | 17 ++++++++++++++++-
+ kmd/src/log.c          | 13 ++++++++++---
+ kmd/src/pipa_standby.c | 35 +++++++++++++++++++++++++++++++----
+ kmd/src/pipa_standby.h |  1 +
+ 4 files changed, 58 insertions(+), 8 deletions(-)
+
+diff --git a/kmd/src/hw.c b/kmd/src/hw.c
+index 33b0bf4..63df9fb 100644
+--- a/kmd/src/hw.c
++++ b/kmd/src/hw.c
+@@ -170,6 +170,7 @@ static volatile LONG g_PipaAsleep;
+ static BOOLEAN g_PipaSlumbering;   /* inside HwStopLockedEx for a sleep */
+ static BOOLEAN g_PipaZapResume;    /* zap still loaded: resume it instead of reloading */
+ extern BOOLEAN DispIsLowPower(VOID);
++#include "pipa_standby.h"
+ static BOOLEAN g_CpHalted = FALSE;
+ static BOOLEAN g_Cb0SafeFree = TRUE;
+ static BOOLEAN g_SplitPagetables = TRUE;
+@@ -2775,6 +2776,7 @@ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
+                 rscOff = PollReg(g_Rscc, RSCC_RSC_STATUS0_DRV0, 1u << 16, 1u << 16, 10000u);
+                 W32(g_Gmu, 0x24C1Cu, 0u);
+             }
++            PipaStandbyNote("slumber ack=%u rsc_off=%u gx_gdsc=0x%x\n", acked, rscOff, R32(g_Gpucc, GPUCC_GX_GDSCR));
+             LogPrint("hw: pipa slumber ack=%u rsc_off=%u rpmh_state=0x%x busy=0x%x gx_gdsc=0x%x\n", acked, rscOff,
+                      R32(g_Gmu, 0x143B0u), R32(g_Gmu, 0x24C30u), R32(g_Gpucc, GPUCC_GX_GDSCR));
+         }
+@@ -3168,7 +3170,8 @@ fail:
+     if (!ok) {
+         g_HwInitFailed = TRUE;
+         LogPrint("hw: HwStartLocked failed once; suppressing further retries so desktop stays responsive\n");
+-        HwStopLocked();
++        /* a failed wake keeps the process page tables so a cold retry can use them */
++        HwStopLockedEx((BOOLEAN)(InterlockedCompareExchange(&g_PipaAsleep, 0, 0) != 0));
+     }
+     ExFreePoolWithTag(fwBuf, A740_POOL_TAG);
+     return ok;
+@@ -4590,7 +4593,16 @@ BOOLEAN HwStart(VOID)
+     if (g_HwReady && InterlockedCompareExchange(&g_PipaAsleep, 0, 0) == 0) return TRUE;
+     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
+     wake = (InterlockedCompareExchange(&g_PipaAsleep, 0, 0) != 0);
++    if (wake) PipaStandbyNote("GPU wake begin\n");
+     ok = HwStartLocked();
++    if (!ok && wake) {
++        /* resume failed: try once more from cold (zap was shut down by the failure path) */
++        PipaStandbyNote("GPU wake failed, retrying from cold\n");
++        g_HwInitFailed = FALSE;
++        g_PipaZapResume = FALSE;
++        ok = HwStartLocked();
++    }
++    if (wake) PipaStandbyNote("GPU wake %s\n", ok ? "ok" : "FAILED");
+     if (ok && !wake) HwStartThermalProfileLocked();
+     if (!ok) InterlockedExchange(&g_PipaAsleep, 0);
+     KeReleaseMutex(&g_HwLock, FALSE);
+@@ -4640,9 +4652,11 @@ static VOID HwPipaSleep(VOID)
+     if (!g_HwReady || !HwIsFenceDone(HwMaxRingSubmittedFence())) {
+         KeReleaseMutex(&g_HwLock, FALSE);
+         HwDcvsThreadStart();
++        PipaStandbyNote("GPU busy, not powering down\n");
+         LogPrint("hw: pipa GPU busy, not powering down\n");
+         return;
+     }
++    PipaStandbyNote("GPU sleep begin\n");
+     InterlockedExchange(&g_PipaAsleep, 1);
+     g_PipaSlumbering = TRUE;
+     HwStopLockedEx(TRUE);
+@@ -4650,6 +4664,7 @@ static VOID HwPipaSleep(VOID)
+     g_PipaZapResume = g_ZapLoaded;
+     InterlockedExchange(&g_CurrentFState, 2);
+     KeReleaseMutex(&g_HwLock, FALSE);
++    PipaStandbyNote("GPU asleep\n");
+     LogPrint("hw: pipa GPU asleep\n");
+ }
+ 
+diff --git a/kmd/src/log.c b/kmd/src/log.c
+index f948e17..2f2374f 100644
+--- a/kmd/src/log.c
++++ b/kmd/src/log.c
+@@ -51,17 +51,24 @@ static ULONG LogRingDrainChunk(PUCHAR Dst, ULONG Cap)
+     return take;
+ }
+ 
++static VOID LogRotatePrevious(VOID);
++static BOOLEAN LogOpenFileDeferred(VOID);
++
+ static VOID LogWriteFileBytes(const UCHAR *Buf, ULONG Len)
+ {
+     IO_STATUS_BLOCK iosb;
+     LARGE_INTEGER off;
+ 
+-    if (g_File == NULL || Len == 0u || g_LogBytes >= A740_LOG_MAX_BYTES) {
++    if (g_File == NULL || Len == 0u) {
+         return;
+     }
+     if (g_LogBytes + Len > A740_LOG_MAX_BYTES) {
+-        Len = (ULONG)(A740_LOG_MAX_BYTES - g_LogBytes);
+-        if (Len == 0u) {
++        /* full: keep the last part as .prev.log and start over */
++        ZwClose(g_File);
++        g_File = NULL;
++        LogRotatePrevious();
++        g_LogBytes = 0;
++        if (!LogOpenFileDeferred()) {
+             return;
+         }
+     }
+diff --git a/kmd/src/pipa_standby.c b/kmd/src/pipa_standby.c
+index b8e2fdd..43b897a 100644
+--- a/kmd/src/pipa_standby.c
++++ b/kmd/src/pipa_standby.c
+@@ -210,7 +210,7 @@ static VOID SbAdd(PCSTR Fmt, ...)
+     g_SbLen = (ULONG)(sizeof(g_SbText) - left);
+ }
+ 
+-static VOID SbFlush(VOID)
++static VOID SbWrite(const CHAR *Text, ULONG Len)
+ {
+     UNICODE_STRING name;
+     OBJECT_ATTRIBUTES oa;
+@@ -218,21 +218,48 @@ static VOID SbFlush(VOID)
+     HANDLE h = NULL;
+     FILE_STANDARD_INFORMATION si;
+ 
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+     RtlInitUnicodeString(&name, L"\\??\\C:\\Windows\\pipa-standby.log");
+     InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+     if (NT_SUCCESS(ZwCreateFile(&h, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+-                                FILE_SHARE_READ, FILE_OPEN_IF,
+-                                FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0))) {
++                                FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF,
++                                FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_WRITE_THROUGH, NULL, 0))) {
+         /* stop growing at 4 MB */
+         if (NT_SUCCESS(ZwQueryInformationFile(h, &iosb, &si, sizeof(si), FileStandardInformation)) &&
+             si.EndOfFile.QuadPart < 4LL * 1024 * 1024) {
+-            (void)ZwWriteFile(h, NULL, NULL, NULL, &iosb, g_SbText, g_SbLen, NULL, NULL);
++            (void)ZwWriteFile(h, NULL, NULL, NULL, &iosb, (PVOID)Text, Len, NULL, NULL);
+         }
+         ZwClose(h);
+     }
++}
++
++static VOID SbFlush(VOID)
++{
++    SbWrite(g_SbText, g_SbLen);
+     g_SbLen = 0u;
+ }
+ 
++VOID PipaStandbyNote(const CHAR *Fmt, ...)
++{
++    CHAR line[256];
++    LARGE_INTEGER t, local;
++    TIME_FIELDS tf;
++    size_t n = 0;
++    va_list ap;
++
++    KeQuerySystemTimePrecise(&t);
++    ExSystemTimeToLocalTime(&t, &local);
++    RtlTimeToTimeFields(&local, &tf);
++    if (!NT_SUCCESS(RtlStringCbPrintfA(line, sizeof(line), "%02d:%02d:%02d.%03d ", tf.Hour, tf.Minute, tf.Second,
++                                       tf.Milliseconds))) return;
++    (void)RtlStringCbLengthA(line, sizeof(line), &n);
++    va_start(ap, Fmt);
++    (void)RtlStringCbVPrintfA(line + n, sizeof(line) - n, Fmt, ap);
++    va_end(ap);
++    (void)RtlStringCbLengthA(line, sizeof(line), &n);
++    SbWrite(line, (ULONG)n);
++}
++
+ static VOID SbClocks(PCSTR Tag, volatile UCHAR *Va, const PIPA_CLK *T, ULONG N)
+ {
+     ULONG i, on = 0u;
+diff --git a/kmd/src/pipa_standby.h b/kmd/src/pipa_standby.h
+index e52c502..c7b994d 100644
+--- a/kmd/src/pipa_standby.h
++++ b/kmd/src/pipa_standby.h
+@@ -1,3 +1,4 @@
+ #pragma once
+ VOID PipaStandbyStart(VOID);
+ VOID PipaStandbyStop(VOID);
++VOID PipaStandbyNote(const CHAR *Fmt, ...);
+-- 
+2.43.0
+

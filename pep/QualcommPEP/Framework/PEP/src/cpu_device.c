@@ -50,7 +50,9 @@ NTSTATUS cpu_device_init(VOID)
         return STATUS_SUCCESS;
     if (KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS) != MOLOKAI_CPU_CNT)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
-    performance_topology = molokai_domain_for_cpu(0u) != MAXULONG;
+    /* Only trust the performance model once a domain is bound: with CPU performance off
+     * the per-CPU tables stay zeroed and would claim every CPU is domain 0, core 0. */
+    performance_topology = molokai_domain(molokai_domain_for_cpu(0u)) != NULL;
     if (!performance_topology)
         KeIpiGenericCall(capture_idle_affinity, 0u);
     topology = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*topology), POOL_TAG);
@@ -68,8 +70,16 @@ NTSTATUS cpu_device_init(VOID)
         for (index = 0u; index < MOLOKAI_CPU_CNT; ++index) {
             uint32_t domain = molokai_domain_for_cpu(index);
             uint32_t core = molokai_core_for_cpu(index);
-            if (!performance_topology && !perf_target_core(idle_affinities[index], &domain, &core))
-                goto done;
+            if (!performance_topology) {
+#if defined(PEP_TARGET_8250)
+                /* SM8250 is one DynamIQ cluster: MPIDR Aff1 is the core (0..7), Aff2 is 0. */
+                domain = 0u;
+                core = (uint32_t)((idle_affinities[index] >> 8) & 0xffu);
+#else
+                if (!perf_target_core(idle_affinities[index], &domain, &core))
+                    goto done;
+#endif
+            }
             if (domain == identity->domain && core == identity->core)
                 break;
         }

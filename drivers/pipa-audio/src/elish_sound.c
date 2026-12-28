@@ -1005,7 +1005,9 @@ static VOID sound_watch_thread_fn(PVOID ctx)
     while (!InterlockedCompareExchange(&g_init_stop, 0, 0)) {
         KeQuerySystemTime(&t);
         elish_adsp_watch_tick((u32)((t.QuadPart - t0.QuadPart) / 10000000ll) + 6u);
-        elish_sleep_ms(20);
+        /* pipa: playback and capture service GLINK themselves every 2 ms. With neither running, 20 ms
+         * polling only keeps the CPUs from sleeping. */
+        elish_sleep_ms(g_play_thread || g_cap_thread ? 20 : 500);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }

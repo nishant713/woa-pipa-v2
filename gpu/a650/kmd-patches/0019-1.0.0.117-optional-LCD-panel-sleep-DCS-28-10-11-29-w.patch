@@ -1,0 +1,144 @@
+From 7fccae7743ccd540a05e2f554fc2b9eebb4d705a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 21:03:04 +0530
+Subject: [PATCH 19/21] 1.0.0.117: optional LCD panel sleep (DCS 28/10, 11/29)
+ while the screen is off (ScreenOffPanelSleep, default 0)
+
+---
+ kmd/src/disp.c | 99 +++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 98 insertions(+), 1 deletion(-)
+
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index ebad588..80b57ad 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -7977,6 +7977,98 @@ static VOID DispPipaDsiClocksOff(VOID)
+     LogPrint("pipa: DSI clocks gated, mask=0x%x\n", (ULONG)mask);
+ }
+ 
++/* pipa 1.0.0.117: put the dual-DSI LCD panel itself to sleep while the screen is off (DCS display-off +
++ * sleep-in on both links, sent while video still runs), and wake it after video restarts.
++ * Parameters\ScreenOffPanelSleep = 1 turns it on (default 0, read at every screen off). */
++static volatile UCHAR *g_PipaDsi[2];
++static PUCHAR          g_PipaDsiCmd;
++static ULONG           g_PipaDsiCmdPa;
++static volatile LONG   g_PipaPanelSlept;
++
++static BOOLEAN DispPipaDcs(ULONG Link, UCHAR Cmd)
++{
++    volatile UCHAR *d = g_PipaDsi[Link];
++    ULONG i, ctrl, dma, intr;
++    BOOLEAN done = FALSE;
++
++    for (i = 0u; i < 500u; i++) {
++        if ((MmioR32(d, UMI_REG_DSI_STATUS0) & UMI_DSI_STATUS0_DMA_BUSY) == 0u) break;
++        KeStallExecutionProcessor(100u);
++    }
++    g_PipaDsiCmd[0] = Cmd; g_PipaDsiCmd[1] = 0u; g_PipaDsiCmd[2] = 0x05u; g_PipaDsiCmd[3] = 0x80u;
++    __asm__ __volatile__("dsb sy" ::: "memory");
++
++    ctrl = MmioR32(d, 0x004u);                       /* DSI_CTRL: bit 2 = command mode enable */
++    dma = MmioR32(d, UMI_REG_DSI_CMD_DMA_CTRL);
++    MmioW32(d, 0x004u, ctrl | (1u << 2));
++    MmioW32(d, UMI_REG_DSI_CMD_DMA_CTRL, (dma | UMI_DSI_CMD_DMA_FROM_FB) & ~UMI_DSI_CMD_DMA_LOW_POWER);
++    intr = MmioR32(d, UMI_REG_DSI_INTR_CTRL);
++    MmioW32(d, UMI_REG_DSI_INTR_CTRL, (intr & 0xAAAAAAAAu) | UMI_DSI_INTR_CMD_DMA_DONE);
++    MmioW32(d, UMI_REG_DSI_DMA_BASE, g_PipaDsiCmdPa);
++    MmioW32(d, UMI_REG_DSI_DMA_LEN, 4u);
++    MmioW32(d, UMI_REG_DSI_TRIG_DMA, 1u);
++    __asm__ __volatile__("dsb sy" ::: "memory");
++    for (i = 0u; i < 500u && !done; i++) {
++        done = (MmioR32(d, UMI_REG_DSI_INTR_CTRL) & UMI_DSI_INTR_CMD_DMA_DONE) != 0u;
++        if (!done) KeStallExecutionProcessor(100u);
++    }
++    intr = MmioR32(d, UMI_REG_DSI_INTR_CTRL);
++    MmioW32(d, UMI_REG_DSI_INTR_CTRL, (intr & 0xAAAAAAAAu) | UMI_DSI_INTR_CMD_DMA_DONE);
++    MmioW32(d, UMI_REG_DSI_CMD_DMA_CTRL, dma);
++    MmioW32(d, 0x004u, ctrl);
++    return done;
++}
++
++static VOID DispPipaDelayMs(ULONG Ms)
++{
++    LARGE_INTEGER t;
++    t.QuadPart = -(LONGLONG)Ms * 10000LL;
++    KeDelayExecutionThread(KernelMode, FALSE, &t);
++}
++
++/* PASSIVE_LEVEL only, video running. */
++static VOID DispPipaPanelSleep(VOID)
++{
++    ULONG i;
++    BOOLEAN ok0, ok1;
++    if (DispPipaParameter(L"ScreenOffPanelSleep", 0u) == 0u || g_PipaPanelSlept != 0) return;
++    for (i = 0u; i < 2u; i++) {
++        if (g_PipaDsi[i] == NULL) {
++            PHYSICAL_ADDRESS pa;
++            pa.QuadPart = (LONGLONG)(i == 0u ? PA_DSI0_BASE : PA_DSI1_BASE);
++            g_PipaDsi[i] = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x400u, PAGE_READWRITE | PAGE_NOCACHE);
++            if (g_PipaDsi[i] == NULL) return;
++        }
++    }
++    if (g_PipaDsiCmd == NULL) {
++        PHYSICAL_ADDRESS low, high, bound;
++        low.QuadPart = 0; high.QuadPart = 0xFFFFFFFFULL; bound.QuadPart = 0;
++        g_PipaDsiCmd = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(64u, low, high, bound, MmNonCached);
++        if (g_PipaDsiCmd == NULL) return;
++        g_PipaDsiCmdPa = (ULONG)MmGetPhysicalAddress(g_PipaDsiCmd).QuadPart;
++    }
++    ok0 = DispPipaDcs(0u, 0x28u); ok1 = DispPipaDcs(1u, 0x28u);      /* display off */
++    LogPrint("pipa: panel display-off done=%u/%u\n", ok0, ok1);
++    if (!ok0 && !ok1) return;                                        /* commands do not go out */
++    InterlockedExchange(&g_PipaPanelSlept, 1);
++    DispPipaDelayMs(30u);
++    ok0 = DispPipaDcs(0u, 0x10u); ok1 = DispPipaDcs(1u, 0x10u);      /* sleep in */
++    LogPrint("pipa: panel sleep-in done=%u/%u\n", ok0, ok1);
++    DispPipaDelayMs(130u);
++}
++
++/* PASSIVE_LEVEL only, video running again. */
++static VOID DispPipaPanelWake(VOID)
++{
++    BOOLEAN ok0, ok1;
++    if (InterlockedExchange(&g_PipaPanelSlept, 0) == 0) return;
++    ok0 = DispPipaDcs(0u, 0x11u); ok1 = DispPipaDcs(1u, 0x11u);      /* sleep out */
++    LogPrint("pipa: panel sleep-out done=%u/%u\n", ok0, ok1);
++    DispPipaDelayMs(130u);
++    ok0 = DispPipaDcs(0u, 0x29u); ok1 = DispPipaDcs(1u, 0x29u);      /* display on */
++    LogPrint("pipa: panel display-on done=%u/%u\n", ok0, ok1);
++}
++
+ static VOID DispPipaScanout(BOOLEAN On)
+ {
+     LARGE_INTEGER wait;
+@@ -7985,7 +8077,10 @@ static VOID DispPipaScanout(BOOLEAN On)
+ 
+     if (!PIPA_PORT) return;
+     if (On) {
+-        if (InterlockedExchange(&g_PipaScanoutStopped, 0) == 0) return;
++        if (InterlockedExchange(&g_PipaScanoutStopped, 0) == 0) {
++            if (KeGetCurrentIrql() == PASSIVE_LEVEL) DispPipaPanelWake();
++            return;
++        }
+         DispPipaDsiClocksOn();
+         for (i = 2u; i-- > 0u;) {                    /* slave first, then master */
+             if ((g_PipaIntfSaved[i] & 1u) != 0u) MmioW32(g_PipaIntfCtl[i], DPU_INTF_TIMING_EN, g_PipaIntfSaved[i]);
+@@ -7994,6 +8089,7 @@ static VOID DispPipaScanout(BOOLEAN On)
+             KeDelayExecutionThread(KernelMode, FALSE, &wait);
+             LogPrint("pipa: scanout restarted, frame=%u line=%u\n",
+                      MmioR32(g_PipaIntfCtl[0], 0x0ACu), MmioR32(g_PipaIntfCtl[0], DPU_INTF_LINE_COUNT_REG));
++            DispPipaPanelWake();
+         }
+         return;
+     }
+@@ -8011,6 +8107,7 @@ static VOID DispPipaScanout(BOOLEAN On)
+         LogPrint("pipa: scanout not stopped, INTF1 en=0x%x INTF2 en=0x%x\n", g_PipaIntfSaved[0], g_PipaIntfSaved[1]);
+         return;
+     }
++    DispPipaPanelSleep();
+     InterlockedExchange(&g_PipaScanoutStopped, 1);
+     for (i = 0u; i < 2u; i++) {
+         if ((g_PipaIntfSaved[i] & 1u) != 0u) MmioW32(g_PipaIntfCtl[i], DPU_INTF_TIMING_EN, 0u);
+-- 
+2.43.0
+

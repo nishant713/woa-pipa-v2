@@ -1,0 +1,79 @@
+From 59b3ca180265bd3ee86941f621cd462937e63425 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 02:03:47 +0530
+Subject: [PATCH 20/21] 1.0.0.118: optional gating of MDP
+ core/LUT/rotator/vsync clocks while the screen is off
+ (ScreenOffGatesMdpClocks, default 0)
+
+---
+ kmd/src/disp.c | 40 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index 80b57ad..cf020a7 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -7940,6 +7940,44 @@ static volatile UCHAR *g_PipaDispcc;
+ static volatile LONG   g_PipaDsiGated;            /* bit i: we switched g_PipaDsiCbcr[i] off */
+ static const ULONG     g_PipaDsiCbcr[8] = { 0x2004u, 0x2008u, 0x202Cu, 0x2034u, 0x2028u, 0x2030u, 0x2038u, 0x203Cu };
+ 
++/* pipa 1.0.0.118: then also gate the display engine's own clocks (rotator, LUT, vsync, MDP core).
++ * Registers keep their contents: the power domain stays on.  Nothing may touch MDP registers while
++ * they are off (the config bus clock stays on).  Parameters\\ScreenOffGatesMdpClocks (default 0). */
++static volatile LONG   g_PipaMdpGated;
++static const ULONG     g_PipaMdpCbcr[4] = { 0x2014u, 0x201Cu, 0x2024u, 0x200Cu };
++
++static VOID DispPipaMdpClocksOn(VOID)
++{
++    LONG mask = InterlockedExchange(&g_PipaMdpGated, 0);
++    ULONG i, n, v;
++    if (mask == 0 || g_PipaDispcc == NULL) return;
++    for (i = 4u; i-- > 0u;) {
++        if ((mask & (1 << i)) == 0) continue;
++        v = READ_REGISTER_ULONG((volatile ULONG *)(g_PipaDispcc + g_PipaMdpCbcr[i]));
++        WRITE_REGISTER_ULONG((volatile ULONG *)(g_PipaDispcc + g_PipaMdpCbcr[i]), v | 1u);
++        for (n = 0u; n < 500u; n++) {
++            if ((READ_REGISTER_ULONG((volatile ULONG *)(g_PipaDispcc + g_PipaMdpCbcr[i])) & 0x80000000u) == 0u) break;
++            KeStallExecutionProcessor(1u);
++        }
++        if (n == 500u) LogPrint("pipa: MDP clock %x did not start\n", g_PipaMdpCbcr[i]);
++    }
++}
++
++static VOID DispPipaMdpClocksOff(VOID)
++{
++    ULONG i, v;
++    LONG mask = 0;
++    if (g_PipaDispcc == NULL || DispPipaParameter(L"ScreenOffGatesMdpClocks", 0u) == 0u) return;
++    for (i = 0u; i < 4u; i++) {
++        v = READ_REGISTER_ULONG((volatile ULONG *)(g_PipaDispcc + g_PipaMdpCbcr[i]));
++        if ((v & 1u) == 0u) continue;
++        mask |= 1 << i;
++        WRITE_REGISTER_ULONG((volatile ULONG *)(g_PipaDispcc + g_PipaMdpCbcr[i]), v & ~1u);
++    }
++    InterlockedExchange(&g_PipaMdpGated, mask);
++    LogPrint("pipa: MDP clocks gated, mask=0x%x\n", (ULONG)mask);
++}
++
+ static VOID DispPipaDsiClocksOn(VOID)
+ {
+     LONG mask = InterlockedExchange(&g_PipaDsiGated, 0);
+@@ -8081,6 +8119,7 @@ static VOID DispPipaScanout(BOOLEAN On)
+             if (KeGetCurrentIrql() == PASSIVE_LEVEL) DispPipaPanelWake();
+             return;
+         }
++        DispPipaMdpClocksOn();
+         DispPipaDsiClocksOn();
+         for (i = 2u; i-- > 0u;) {                    /* slave first, then master */
+             if ((g_PipaIntfSaved[i] & 1u) != 0u) MmioW32(g_PipaIntfCtl[i], DPU_INTF_TIMING_EN, g_PipaIntfSaved[i]);
+@@ -8116,6 +8155,7 @@ static VOID DispPipaScanout(BOOLEAN On)
+     LogPrint("pipa: scanout stopped, INTF1 en=0x%x INTF2 en=0x%x line=%u\n", g_PipaIntfSaved[0],
+              g_PipaIntfSaved[1], MmioR32(g_PipaIntfCtl[0], DPU_INTF_LINE_COUNT_REG));
+     DispPipaDsiClocksOff();
++    DispPipaMdpClocksOff();
+ }
+ 
+ static VOID DispEnterLowPower(VOID)
+-- 
+2.43.0
+

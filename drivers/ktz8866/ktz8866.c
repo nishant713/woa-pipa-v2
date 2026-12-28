@@ -35,6 +35,14 @@ typedef struct _DEV_CTX {
     PVOID dispReg;          /* GUID_CONSOLE_DISPLAY_STATE registration */
     UCHAR savedEn, savedLsb, savedMsb;
     BOOLEAN blanked;
+    /* pipa (15 Dec): display on/off from elishrgpu (\Callback\PipaDisplayPower) as well */
+    PCALLBACK_OBJECT kmdCbObj;
+    PVOID kmdCbReg;
+    WDFWORKITEM work;
+    WDFWAITLOCK lock;
+    volatile LONG want;     /* 1 on, 0 off, -1 nothing pending */
+    volatile LONG wantSrc;  /* 1 console display state, 2 elishrgpu monitor power, 3 elishrgpu visibility */
+    volatile LONG wantLevel; /* pipa (18 Dec): brightness from the KMD's DXGK_BRIGHTNESS_INTERFACE, -1 none */
 } DEV_CTX, *PDEV_CTX;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEV_CTX, GetCtx)
 
@@ -48,31 +56,121 @@ EVT_WDF_DEVICE_D0_ENTRY KtzD0Entry;
 static const GUID KtzGuidDisplayState = { 0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 } };
 static NTSTATUS KtzWrite(PDEV_CTX c, UCHAR reg, UCHAR val);
 static NTSTATUS KtzRead(PDEV_CTX c, UCHAR reg, UCHAR *val);
+static VOID KtzSaveDword(WDFDEVICE d, PCWSTR name, ULONG v);
+
+/* pipa (15 Dec): a small text log in \SystemRoot\Temp\ktz8866.log (fetched by the test cycle), PASSIVE only */
+static VOID KtzFileLog(PCSTR fmt, ...)
+{
+    CHAR line[200]; va_list ap; UNICODE_STRING name; OBJECT_ATTRIBUTES oa; IO_STATUS_BLOCK io; HANDLE h;
+    LARGE_INTEGER t, lt; TIME_FIELDS tf; size_t len = 0;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    KeQuerySystemTime(&t); ExSystemTimeToLocalTime(&t, &lt); RtlTimeToTimeFields(&lt, &tf);
+    RtlStringCbPrintfA(line, sizeof(line), "%02d:%02d:%02d.%03d ", tf.Hour, tf.Minute, tf.Second, tf.Milliseconds);
+    RtlStringCbLengthA(line, sizeof(line), &len);
+    va_start(ap, fmt);
+    RtlStringCbVPrintfA(line + len, sizeof(line) - len - 2, fmt, ap);
+    va_end(ap);
+    RtlStringCbCatA(line, sizeof(line), "\r\n");
+    RtlStringCbLengthA(line, sizeof(line), &len);
+    RtlInitUnicodeString(&name, L"\\SystemRoot\\Temp\\ktz8866.log");
+    InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (NT_SUCCESS(ZwCreateFile(&h, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL,
+                                FILE_SHARE_READ, FILE_OPEN_IF, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0))) {
+        ZwWriteFile(h, NULL, NULL, NULL, &io, line, (ULONG)len, NULL, NULL);
+        ZwClose(h);
+    }
+}
+#define FLOG(fmt, ...) do { LOG(fmt, __VA_ARGS__); KtzFileLog(fmt, __VA_ARGS__); } while (0)
+
+/* Turn the backlight off / restore it.  Serialized by c->lock; PASSIVE_LEVEL (work item). */
+static VOID KtzApply(PDEV_CTX c, BOOLEAN on, LONG src)
+{
+    NTSTATUS st = STATUS_SUCCESS;
+    if (!c->spb) return;
+    WdfWaitLockAcquire(c->lock, NULL);
+    if (!on && !c->blanked) {
+        if (NT_SUCCESS(KtzRead(c, KTZ_BL_EN, &c->savedEn)) && NT_SUCCESS(KtzRead(c, KTZ_BRT_LSB, &c->savedLsb)) &&
+            NT_SUCCESS(KtzRead(c, KTZ_BRT_MSB, &c->savedMsb))) {
+            KtzWrite(c, KTZ_BRT_LSB, 0); KtzWrite(c, KTZ_BRT_MSB, 0);
+            st = KtzWrite(c, KTZ_BL_EN, (UCHAR)(c->savedEn & ~0x40));   /* bit6 = BL_EN */
+            c->blanked = TRUE;
+        } else {
+            st = STATUS_IO_DEVICE_ERROR;
+        }
+        FLOG("display off (src %ld) -> backlight off (bl_en was 0x%02X) st=0x%08X", src, c->savedEn, st);
+    } else if (on && c->blanked) {
+        st = KtzWrite(c, KTZ_BL_EN, c->savedEn);
+        KtzWrite(c, KTZ_BRT_LSB, c->savedLsb); KtzWrite(c, KTZ_BRT_MSB, c->savedMsb);
+        c->blanked = FALSE;
+        FLOG("display on (src %ld) -> backlight restored st=0x%08X", src, st);
+    } else {
+        FLOG("display %s (src %ld): backlight already %s", on ? "on" : "off", src, c->blanked ? "off" : "on");
+    }
+    WdfWaitLockRelease(c->lock);
+}
+
+EVT_WDF_WORKITEM KtzWork;
+VOID KtzWork(WDFWORKITEM w)
+{
+    PDEV_CTX c = GetCtx(WdfWorkItemGetParentObject(w));
+    LONG want = InterlockedExchange(&c->want, -1);
+    LONG lvl = InterlockedExchange(&c->wantLevel, -1);
+    if (want >= 0)
+        KtzApply(c, want != 0, c->wantSrc);
+    if (lvl >= 0 && c->spb) {
+        /* pipa (18 Dec): Windows brightness slider; 0..2047, never fully dark from here */
+        ULONG v = (ULONG)lvl;
+        NTSTATUS st = STATUS_SUCCESS;
+        if (v > 2047u) v = 2047u;
+        if (v < 8u) v = 8u;
+        WdfWaitLockAcquire(c->lock, NULL);
+        if (c->blanked) {            /* screen is off: the new level applies when it comes back */
+            c->savedLsb = (UCHAR)(v & 7u);
+            c->savedMsb = (UCHAR)((v >> 3) & 0xFFu);
+        } else {
+            st = KtzWrite(c, KTZ_BRT_LSB, (UCHAR)(v & 7u));
+            if (NT_SUCCESS(st)) st = KtzWrite(c, KTZ_BRT_MSB, (UCHAR)((v >> 3) & 0xFFu));
+        }
+        WdfWaitLockRelease(c->lock);
+        KtzSaveDword(WdfWorkItemGetParentObject(w), L"KtzBrightnessNow", v);
+        FLOG("brightness %lu from the display driver st=0x%08X", v, st);
+    }
+}
+
+static VOID KtzRequest(PDEV_CTX c, BOOLEAN on, LONG src)
+{
+    c->wantSrc = src;
+    InterlockedExchange(&c->want, on ? 1 : 0);
+    if (c->work)
+        WdfWorkItemEnqueue(c->work);
+}
 
 /* Console display on/off (power button, screen timeout): turn the backlight off with the panel.
  * Value: 0 = off, 1 = on, 2 = dimmed. Called at PASSIVE_LEVEL, also once right after registering. */
 POWER_SETTING_CALLBACK KtzDisplayState;
 NTSTATUS KtzDisplayState(LPCGUID g, PVOID val, ULONG len, PVOID ctx)
 {
-    PDEV_CTX c = (PDEV_CTX)ctx; ULONG on; NTSTATUS st = STATUS_SUCCESS;
+    PDEV_CTX c = (PDEV_CTX)ctx;
     UNREFERENCED_PARAMETER(g);
-    if (len < sizeof(ULONG) || !c->spb) return STATUS_SUCCESS;
-    on = *(PULONG)val;
-    if (on == 0 && !c->blanked) {
-        if (NT_SUCCESS(KtzRead(c, KTZ_BL_EN, &c->savedEn)) && NT_SUCCESS(KtzRead(c, KTZ_BRT_LSB, &c->savedLsb)) &&
-            NT_SUCCESS(KtzRead(c, KTZ_BRT_MSB, &c->savedMsb))) {
-            KtzWrite(c, KTZ_BRT_LSB, 0); KtzWrite(c, KTZ_BRT_MSB, 0);
-            st = KtzWrite(c, KTZ_BL_EN, (UCHAR)(c->savedEn & ~0x40));   /* bit6 = BL_EN */
-            c->blanked = TRUE;
-        }
-        LOG("display off -> backlight off (bl_en was 0x%02X) st=0x%08X", c->savedEn, st);
-    } else if (on != 0 && c->blanked) {
-        st = KtzWrite(c, KTZ_BL_EN, c->savedEn);
-        KtzWrite(c, KTZ_BRT_LSB, c->savedLsb); KtzWrite(c, KTZ_BRT_MSB, c->savedMsb);
-        c->blanked = FALSE;
-        LOG("display on -> backlight restored st=0x%08X", st);
-    }
+    if (len < sizeof(ULONG)) return STATUS_SUCCESS;
+    KtzFileLog("console display state %lu", *(PULONG)val);
+    KtzRequest(c, *(PULONG)val != 0, 1);
     return STATUS_SUCCESS;
+}
+
+/* pipa: elishrgpu notifies \Callback\PipaDisplayPower: Argument1 = 1 on / 0 off, Argument2 = source
+ * (2 monitor power D-state, 3 VidPN source visibility).  Any IRQL <= DISPATCH: only queue. */
+CALLBACK_FUNCTION KtzKmdDisplay;
+VOID KtzKmdDisplay(PVOID ctx, PVOID a1, PVOID a2)
+{
+    PDEV_CTX c = (PDEV_CTX)ctx;
+    if ((ULONG_PTR)a2 == 4u) {       /* pipa (18 Dec): Argument1 = brightness level 0..2047 */
+        InterlockedExchange(&c->wantLevel, (LONG)(ULONG_PTR)a1);
+        if (c->work)
+            WdfWorkItemEnqueue(c->work);
+        return;
+    }
+    KtzRequest(c, (ULONG_PTR)a1 != 0, (LONG)(ULONG_PTR)a2);
 }
 
 typedef struct { SPB_TRANSFER_LIST list; SPB_TRANSFER_LIST_ENTRY second; } SEQ2;
@@ -150,10 +248,27 @@ NTSTATUS KtzPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
     WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&op, &path, GENERIC_READ | GENERIC_WRITE);
     st = WdfIoTargetOpen(c->spb, &op);
     LOG("open SPB target st=0x%08X", st);
+    if (NT_SUCCESS(st) && !c->work) {
+        WDF_WORKITEM_CONFIG wc; WDF_OBJECT_ATTRIBUTES wa;
+        WDF_WORKITEM_CONFIG_INIT(&wc, KtzWork);
+        WDF_OBJECT_ATTRIBUTES_INIT(&wa); wa.ParentObject = dev;
+        c->want = -1; c->wantLevel = -1;
+        (VOID)WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &c->lock);
+        (VOID)WdfWorkItemCreate(&wc, &wa, &c->work);
+    }
+    if (NT_SUCCESS(st) && !c->kmdCbReg) {
+        UNICODE_STRING cbn; OBJECT_ATTRIBUTES coa; NTSTATUS cs;
+        RtlInitUnicodeString(&cbn, L"\\Callback\\PipaDisplayPower");
+        InitializeObjectAttributes(&coa, &cbn, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE, NULL, NULL);
+        cs = ExCreateCallback(&c->kmdCbObj, &coa, TRUE, TRUE);
+        if (NT_SUCCESS(cs))
+            c->kmdCbReg = ExRegisterCallback(c->kmdCbObj, KtzKmdDisplay, c);
+        FLOG("elishrgpu display callback st=0x%08X reg %p", cs, c->kmdCbReg);
+    }
     if (NT_SUCCESS(st) && !c->dispReg) {
         NTSTATUS rs = PoRegisterPowerSettingCallback(WdfDeviceWdmGetDeviceObject(dev), &KtzGuidDisplayState,
                                                      KtzDisplayState, c, &c->dispReg);
-        LOG("display-state callback st=0x%08X", rs);
+        FLOG("display-state callback st=0x%08X", rs);
     }
     return st;
 }
@@ -162,6 +277,9 @@ NTSTATUS KtzRelease(WDFDEVICE dev, WDFCMRESLIST xl)
 {
     PDEV_CTX c = GetCtx(dev); UNREFERENCED_PARAMETER(xl);
     if (c->dispReg) { PoUnregisterPowerSettingCallback(c->dispReg); c->dispReg = NULL; }
+    if (c->kmdCbReg) { ExUnregisterCallback(c->kmdCbReg); c->kmdCbReg = NULL; }
+    if (c->kmdCbObj) { ObDereferenceObject(c->kmdCbObj); c->kmdCbObj = NULL; }
+    if (c->work) WdfWorkItemFlush(c->work);
     if (c->spb) { WdfIoTargetClose(c->spb); WdfObjectDelete(c->spb); c->spb = NULL; }
     return STATUS_SUCCESS;
 }
@@ -185,7 +303,7 @@ NTSTATUS KtzD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
     KtzSaveDword(dev, L"KtzBlEn", v[5]);
     packed = ((ULONG)v[4] << 3) | (v[3] & 7);
     KtzSaveDword(dev, L"KtzBrightnessNow", packed);
-    LOG("id=0x%02X bl_en=0x%02X brightness=%lu okmask=0x%02X", v[0], v[5], packed, okmask);
+    FLOG("D0Entry id=0x%02X bl_en=0x%02X brightness=%lu okmask=0x%02X", v[0], v[5], packed, okmask);
 
     if (NT_SUCCESS(WdfDeviceOpenRegistryKey(dev, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &k))) {
         RtlInitUnicodeString(&n, L"Brightness");

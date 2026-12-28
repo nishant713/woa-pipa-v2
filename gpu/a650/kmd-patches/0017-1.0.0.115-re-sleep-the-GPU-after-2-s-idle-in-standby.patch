@@ -1,0 +1,161 @@
+From 38b159b70894e37a682d2fd8fe4853d7b3bc36b2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 19:03:58 +0530
+Subject: [PATCH 17/21] 1.0.0.115: re-sleep the GPU after 2 s idle in standby;
+ sleep totals in the log; concurrent wake waits
+
+---
+ kmd/src/hw.c           | 35 +++++++++++++++++++++++++++++------
+ kmd/src/pipa_standby.c | 14 ++++++++++----
+ 2 files changed, 39 insertions(+), 10 deletions(-)
+
+diff --git a/kmd/src/hw.c b/kmd/src/hw.c
+index 63df9fb..bd41720 100644
+--- a/kmd/src/hw.c
++++ b/kmd/src/hw.c
+@@ -170,6 +170,9 @@ static volatile LONG g_PipaAsleep;
+ static BOOLEAN g_PipaSlumbering;   /* inside HwStopLockedEx for a sleep */
+ static BOOLEAN g_PipaZapResume;    /* zap still loaded: resume it instead of reloading */
+ extern BOOLEAN DispIsLowPower(VOID);
++static volatile LONG64 g_PipaLastSubmit;   /* KeQueryInterruptTime of the last submit */
++static ULONG g_PipaSleeps;
++static ULONGLONG g_PipaAsleepSince, g_PipaAsleepTotal;
+ #include "pipa_standby.h"
+ static BOOLEAN g_CpHalted = FALSE;
+ static BOOLEAN g_Cb0SafeFree = TRUE;
+@@ -2776,7 +2779,7 @@ static VOID HwStopLockedEx(BOOLEAN PreserveUserAs)
+                 rscOff = PollReg(g_Rscc, RSCC_RSC_STATUS0_DRV0, 1u << 16, 1u << 16, 10000u);
+                 W32(g_Gmu, 0x24C1Cu, 0u);
+             }
+-            PipaStandbyNote("slumber ack=%u rsc_off=%u gx_gdsc=0x%x\n", acked, rscOff, R32(g_Gpucc, GPUCC_GX_GDSCR));
++            if (g_PipaSleeps < 20u) PipaStandbyNote("slumber ack=%u rsc_off=%u gx_gdsc=0x%x\n", acked, rscOff, R32(g_Gpucc, GPUCC_GX_GDSCR));
+             LogPrint("hw: pipa slumber ack=%u rsc_off=%u rpmh_state=0x%x busy=0x%x gx_gdsc=0x%x\n", acked, rscOff,
+                      R32(g_Gmu, 0x143B0u), R32(g_Gmu, 0x24C30u), R32(g_Gpucc, GPUCC_GX_GDSCR));
+         }
+@@ -4587,13 +4590,30 @@ static VOID HwStopThermalProfileLocked(VOID)
+     }
+ }
+ 
++VOID HwPipaSleepStats(ULONG *Sleeps, ULONGLONG *AsleepMs)
++{
++    ULONGLONG t = g_PipaAsleepTotal;
++    if (InterlockedCompareExchange(&g_PipaAsleep, 0, 0) != 0) t += KeQueryInterruptTime() - g_PipaAsleepSince;
++    *Sleeps = g_PipaSleeps;
++    *AsleepMs = t / 10000ULL;
++}
++
+ BOOLEAN HwStart(VOID)
+ {
+     BOOLEAN ok, wake;
+     if (g_HwReady && InterlockedCompareExchange(&g_PipaAsleep, 0, 0) == 0) return TRUE;
+     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
+     wake = (InterlockedCompareExchange(&g_PipaAsleep, 0, 0) != 0);
+-    if (wake) PipaStandbyNote("GPU wake begin\n");
++    if (wake && g_HwReady) {
++        /* another thread is finishing the wake (BO state refresh): wait for it */
++        LARGE_INTEGER ms; ULONG i;
++        KeReleaseMutex(&g_HwLock, FALSE);
++        ms.QuadPart = -10000LL;
++        for (i = 0u; i < 500u && InterlockedCompareExchange(&g_PipaAsleep, 0, 0) != 0; i++)
++            KeDelayExecutionThread(KernelMode, FALSE, &ms);
++        return TRUE;
++    }
++    if (wake) g_PipaAsleepTotal += KeQueryInterruptTime() - g_PipaAsleepSince;
+     ok = HwStartLocked();
+     if (!ok && wake) {
+         /* resume failed: try once more from cold (zap was shut down by the failure path) */
+@@ -4602,7 +4622,7 @@ BOOLEAN HwStart(VOID)
+         g_PipaZapResume = FALSE;
+         ok = HwStartLocked();
+     }
+-    if (wake) PipaStandbyNote("GPU wake %s\n", ok ? "ok" : "FAILED");
++    if (wake && (!ok || g_PipaSleeps <= 20u)) PipaStandbyNote("GPU wake %s\n", ok ? "ok" : "FAILED");
+     if (ok && !wake) HwStartThermalProfileLocked();
+     if (!ok) InterlockedExchange(&g_PipaAsleep, 0);
+     KeReleaseMutex(&g_HwLock, FALSE);
+@@ -4647,16 +4667,17 @@ static VOID HwPipaSleep(VOID)
+ {
+     if (!PIPA_PORT || KeGetCurrentIrql() != PASSIVE_LEVEL || !g_HwReady || g_HwWedged) return;
+     if (InterlockedCompareExchange(&g_PipaAsleep, 0, 0) != 0 || !PipaGpuOffAllowed()) return;
++    if (KeQueryInterruptTime() - (ULONGLONG)InterlockedCompareExchange64(&g_PipaLastSubmit, 0, 0) < 20000000ULL) return;
+     HwDcvsThreadStop();
+     KeWaitForSingleObject(&g_HwLock, Executive, KernelMode, FALSE, NULL);
+     if (!g_HwReady || !HwIsFenceDone(HwMaxRingSubmittedFence())) {
+         KeReleaseMutex(&g_HwLock, FALSE);
+         HwDcvsThreadStart();
+-        PipaStandbyNote("GPU busy, not powering down\n");
++        if (g_PipaSleeps < 20u) PipaStandbyNote("GPU busy, not powering down\n");
+         LogPrint("hw: pipa GPU busy, not powering down\n");
+         return;
+     }
+-    PipaStandbyNote("GPU sleep begin\n");
++    if (g_PipaSleeps < 20u) PipaStandbyNote("GPU sleep begin\n");
+     InterlockedExchange(&g_PipaAsleep, 1);
+     g_PipaSlumbering = TRUE;
+     HwStopLockedEx(TRUE);
+@@ -4664,7 +4685,8 @@ static VOID HwPipaSleep(VOID)
+     g_PipaZapResume = g_ZapLoaded;
+     InterlockedExchange(&g_CurrentFState, 2);
+     KeReleaseMutex(&g_HwLock, FALSE);
+-    PipaStandbyNote("GPU asleep\n");
++    g_PipaAsleepSince = KeQueryInterruptTime();
++    if (g_PipaSleeps++ < 20u) PipaStandbyNote("GPU asleep\n");
+     LogPrint("hw: pipa GPU asleep\n");
+ }
+ 
+@@ -6108,6 +6130,7 @@ NTSTATUS HwSubmitPrioEx(ULONG Prio, A740_AS *As, const ULONGLONG *IbIova, const
+     ULONGLONG vaFenceBv = vaMemptrs + (MEMPTRS_RING(ring) + MEMPTRS_OFF_FENCE_BV) * 4ULL;
+     ULONGLONG vaTtbr0Mem = vaMemptrs + (MEMPTRS_RING(ring) + MEMPTRS_OFF_TTBR0_LO) * 4ULL;
+ 
++    InterlockedExchange64(&g_PipaLastSubmit, (LONG64)KeQueryInterruptTime());
+     HwPipaWake();
+     if (!g_HwReady || g_RingVa[ring] == NULL || g_Kgsl == NULL) return STATUS_DEVICE_NOT_READY;
+     if (Count == 0 || Count > 512u) return STATUS_INVALID_PARAMETER;
+diff --git a/kmd/src/pipa_standby.c b/kmd/src/pipa_standby.c
+index 43b897a..89f271b 100644
+--- a/kmd/src/pipa_standby.c
++++ b/kmd/src/pipa_standby.c
+@@ -8,6 +8,7 @@
+ 
+ extern BOOLEAN DispIsLowPower(VOID);
+ extern VOID EngNotifyFState(unsigned int FState);
++extern VOID HwPipaSleepStats(ULONG *Sleeps, ULONGLONG *AsleepMs);
+ 
+ typedef struct { ULONG off; PCSTR name; } PIPA_CLK;
+ 
+@@ -315,6 +316,11 @@ static VOID SbSnapshot(PCSTR Why, volatile UCHAR *Gcc, volatile UCHAR *Disp, vol
+               READ_REGISTER_ULONG((volatile ULONG *)(Gpu + 0x100cu)));
+     else
+         SbAdd("gpu: bus clock off\r\n");
++    {
++        ULONG n; ULONGLONG ms;
++        HwPipaSleepStats(&n, &ms);
++        SbAdd("gpu sleeps=%u asleep_ms=%I64u\r\n", n, ms);
++    }
+     SbFlush();
+ }
+ 
+@@ -330,16 +336,16 @@ static VOID SbThreadProc(PVOID Context)
+     disp = SbMap(0x0AF00000ULL, 0x10000u);
+     aoss = SbMap(0x0C3F0000ULL, 0x400u);
+     gpu  = SbMap(0x03D90000ULL, 0x2000u);
+-    wait.QuadPart = -30LL * 10000000LL;
++    wait.QuadPart = -2LL * 10000000LL;
+     while (gcc != NULL && KeWaitForSingleObject(&g_SbStop, Executive, KernelMode, FALSE, &wait) == STATUS_TIMEOUT) {
+         BOOLEAN low = DispIsLowPower();
+         ticks++;
+         if (low) {
+-            SbSnapshot("standby", gcc, disp, aoss, gpu);
+-            EngNotifyFState(2u);    /* power the GPU down again if something woke it */
++            if (ticks % 15u == 0u) SbSnapshot("standby", gcc, disp, aoss, gpu);
++            EngNotifyFState(2u);    /* power the GPU down again once it has been idle for 2 s */
+         }
+         else if (wasLow) SbSnapshot("after-wake", gcc, disp, aoss, gpu);
+-        else if (ticks == 4u) SbSnapshot("awake", gcc, disp, aoss, gpu);
++        else if (ticks == 60u) SbSnapshot("awake", gcc, disp, aoss, gpu);
+         wasLow = low;
+     }
+     if (gcc != NULL) MmUnmapIoSpace((PVOID)gcc, 0x1F0000u);
+-- 
+2.43.0
+

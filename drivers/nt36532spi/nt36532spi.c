@@ -81,6 +81,10 @@
 #define NVT_CHUNK         1024u          /* bytes per page-set when writing SRAM */
 #define MAX_RD            128u
 
+#pragma pack(push, 1)
+typedef struct { UCHAR tip; UCHAR cid; USHORT x; USHORT y; } CONTACT;   /* HID contact (report layout), packed as before */
+#pragma pack(pop)
+
 typedef struct _DEV_CTX {
     PUCHAR se;
     ULONG seLen;
@@ -95,14 +99,31 @@ typedef struct _DEV_CTX {
     USHORT scan;
     BOOLEAN sentUp;
     UCHAR lastCid[10];
-    UCHAR down[10]; USHORT lx[10], ly[10];   /* per-contact state: every contact that goes away gets a tip=0 report */
-    ULONG hbLift;
-    ULONG hbPolls, hbReads, hbFail, hbReports, hbDropped, hbTouch;
-    ULONG deadPolls, recoveries;      /* touch drop-out recovery (2026-11-28) */
-    LONGLONG lastRecover;
+    /* pipa (18 Dec): poll thread + high-resolution timer. The one-shot passive WDF timer ran on the
+     * 15.6 ms system tick (10 ms asked -> 15.6/31.2 ms), so finger tracking was ~40 Hz and uneven,
+     * and the HID scan time was a fixed +20 ms. Now 8 ms (125 Hz) while touching, real scan time. */
+    PKTHREAD thread;
+    KEVENT wake;
+    KMUTEX pollLock;
+    PEX_TIMER hrTimer;
+    volatile LONG stop;
+    CONTACT trk[10];
+    UCHAR trkMiss[10];
+    ULONG trkN;
+    ULONGLONG lastCheck;
+    ULONG dead;
+    ULONG wdtCnt;
+    ULONGLONG wdtLast;
+    /* pipa (26 Dec): no touch while the screen is off */
+    PVOID displayNotify;
+    volatile LONG displayOff;
+    volatile LONG resume;
+    /* pipa (28 Dec): host command 0x11 (deep sleep, as in Novatek's own suspend) some time after screen-off */
+    ULONGLONG offSince;
+    ULONG slept;
+    ULONG sl[6];     /* count, state before, write status, state 1 s after, resumes that reloaded, delay */
 } DEV_CTX, *PDEV_CTX;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEV_CTX, GetCtx)
-static VOID BringUp(PDEV_CTX c);
 
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD NtDeviceAdd;
@@ -111,6 +132,7 @@ EVT_WDF_DEVICE_RELEASE_HARDWARE NtRelease;
 EVT_WDF_DEVICE_D0_ENTRY NtD0Entry;
 EVT_WDF_DEVICE_D0_EXIT NtD0Exit;
 EVT_WDF_TIMER NtPoll;
+static LONG NtPollOnce(PDEV_CTX c);
 EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL NtIoctl;
 
 static __forceinline ULONG rd(PDEV_CTX c, ULONG o) { return READ_REGISTER_ULONG((volatile ULONG *)(c->se + o)); }
@@ -131,6 +153,7 @@ static VOID GeniPacking8(PDEV_CTX c)
     wr(c, SE_GENI_BYTE_GRAN, 0);  /* bpw / 16 */
 }
 
+static ULONG g_d[20];    /* status readout, see NtDiagFlush */
 static NTSTATUS GeniInit(PDEV_CTX c)
 {
     ULONG fw = rd(c, GENI_FW_REVISION_RO), proto = (fw >> 8) & 0xFF, hw0 = rd(c, SE_HW_PARAM_0);
@@ -243,6 +266,7 @@ static NTSTATUS NvtRead(PDEV_CTX c, ULONG addr, UCHAR *out, ULONG n)
 
 /* NT36532 cascade map + hw info (nt36xxx_mem_map.h) */
 #define SWRST_N8_ADDR        0x03F0FE      /* pipa DT novatek,swrst-n8-addr */
+#define SWRST_SIF_ADDR       0x1FB43E
 #define EVENT_BUF_ADDR       0x125800
 #define EV_HOST_CMD          0x50
 #define EV_RESET_COMPLETE    0x60
@@ -345,14 +369,17 @@ static NTSTATUS Download(PDEV_CTX c, const UCHAR *fw, ULONG fwsize)
     if (!scratch) return STATUS_INSUFFICIENT_RESOURCES;
     for (tries = 0; tries < 3; tries++) {
         t0 = KeQueryPerformanceCounter(&f);
+        NvtWriteAddr(c, 0x7FFF80, 0x5A);               /* eng reset: needed to revive a crashed cascade chip */
+        KeStallExecutionProcessor(1000);
         NvtWriteAddr(c, SWRST_N8_ADDR, 0x69);          /* bootloader reset */
-        KeStallExecutionProcessor(5000);
+        NvtWriteAddr(c, SWRST_SIF_ADDR, 0x69);   /* reset address used by the vendor/XNU path on NT36532 */
+        KeStallExecutionProcessor(35000);
         SetCrcBank(c, ILM_DES_ADDR, m[0].sram, ILM_LENGTH_ADDR, m[0].size, G_ILM_CHECKSUM_ADDR, m[0].crc);
         SetCrcBank(c, DLM_DES_ADDR, m[1].sram, DLM_LENGTH_ADDR, m[1].size, G_DLM_CHECKSUM_ADDR, m[1].crc);
         if (casc) NvtWriteAddr(c, TX_AUTO_COPY_EN, 0x56); /* CHECK_TX_AUTO_COPY_EN */
         for (i = 0, st = STATUS_SUCCESS; i < parts && NT_SUCCESS(st); i++)
             if (m[i].size) st = WriteSram(c, fw, m[i].sram, m[i].size + 1, m[i].bin, scratch);
-        if (!NT_SUCCESS(st)) { LOG("write firmware failed %08X", st); continue; }
+        if (!NT_SUCCESS(st)) { g_d[19] = 0x10000000u | (ULONG)(st & 0xFFFF); LOG("write firmware failed %08X", st); continue; }
         if (casc) {
             for (i = 0; i < 200; i++) { NvtRead(c, TX_AUTO_COPY_EN, b, 1); if (b[0] == 0) break; KeStallExecutionProcessor(1000); }
             LOG("auto copy wait i=%lu val=%02X", i, b[0]);
@@ -365,7 +392,12 @@ static NTSTATUS Download(PDEV_CTX c, const UCHAR *fw, ULONG fwsize)
         KeStallExecutionProcessor(5000);
         t1 = KeQueryPerformanceCounter(NULL);
         LOG("download pass %lu took %lu ms", tries, (ULONG)((t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart));
-        st = CheckResetState(c, RESET_STATE_INIT, 10);
+        st = CheckResetState(c, RESET_STATE_INIT, 30);
+        {
+            UCHAR q[6] = { 0 }, k[2] = { 0 };
+            NvtRead(c, EVENT_BUF_ADDR | EV_RESET_COMPLETE, q, 5); NvtRead(c, BLD_ILM_DLM_CRC_ADDR, k, 1);
+            g_d[18] = (ULONG)q[0] | ((ULONG)q[1] << 8) | ((ULONG)k[0] << 16) | (tries << 24);
+        }
         if (NT_SUCCESS(st)) break;
         {   /* nvt_read_bld_hw_crc */
             UCHAR g[4], r[4];
@@ -404,6 +436,18 @@ static NTSTATUS LoadFile(PCWSTR path, UCHAR **buf, ULONG *len)
     return st;
 }
 
+/* Status readout: Services\nt36532spi\Diag, value S (REG_BINARY, 20 ULONGs), written about once a second.
+ * 0 d0entries 1 geni status 2 chip id 3 fwOk 4 D0 exits 5 polls 6 reads ok 7 read fails 8 last fail status
+ * 9 reports with contacts 10 delivered 11 not delivered 12 watchdog state bytes 13 reloads
+ * 14 event bytes 0..3 15 polling 16 event bytes 4..7 17 HID read requests */
+static VOID NtDiagFlush(PDEV_CTX c)
+{
+    g_d[3] = c->fwOk; g_d[15] = c->polling;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    RtlCreateRegistryKey(RTL_REGISTRY_SERVICES, L"nt36532spi\\Diag");
+    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"nt36532spi\\Diag", L"S", REG_BINARY, g_d, sizeof(g_d));
+}
+
 /* event buffer: 1 + 6*10 fingers (+pressure at 1+98+i), pen 14 bytes after 65 */
 #define POINT_DATA_LEN 65
 #define PEN_DATA_LEN   14
@@ -419,7 +463,6 @@ static NTSTATUS LoadFile(PCWSTR path, UCHAR **buf, ULONG *len)
 #define PX 1480     /* 0.01 cm */
 #define PY 2370
 #pragma pack(push, 1)
-typedef struct { UCHAR tip; UCHAR cid; USHORT x; USHORT y; } CONTACT;
 typedef struct { UCHAR rid; CONTACT c[MAX_CONTACTS]; USHORT scan; UCHAR count; } TOUCH_REPORT;
 #pragma pack(pop)
 
@@ -470,6 +513,7 @@ VOID NtIoctl(WDFQUEUE q, WDFREQUEST r, size_t outLen, size_t inLen, ULONG code)
         HID_DEVICE_ATTRIBUTES a = { sizeof(a), 0x0603 /* Novatek */, 0x6532, 0x0001 };
         st = CopyOut(r, &a, sizeof(a)); break; }
     case IOCTL_HID_READ_REPORT:
+        g_d[17]++;
         st = WdfRequestForwardToIoQueue(r, c->readQ);
         if (NT_SUCCESS(st)) return;
         break;
@@ -502,118 +546,313 @@ VOID NtIoctl(WDFQUEUE q, WDFREQUEST r, size_t outLen, size_t inLen, ULONG code)
     WdfRequestComplete(r, st);
 }
 
-static VOID SendReport(PDEV_CTX c, const TOUCH_REPORT *rep)
+static BOOLEAN SendReport(PDEV_CTX c, const TOUCH_REPORT *rep)
 {
     WDFREQUEST r;
-    if (!c->readQ) return;
+    if (!c->readQ) return FALSE;
     NTSTATUS st;
-    if (!NT_SUCCESS(WdfIoQueueRetrieveNextRequest(c->readQ, &r))) { c->hbDropped++; return; }   /* nobody reading: drop */
-    c->hbReports++;
+    if (!NT_SUCCESS(WdfIoQueueRetrieveNextRequest(c->readQ, &r))) return FALSE;   /* nobody reading */
     st = CopyOut(r, rep, sizeof(*rep));
     if (!NT_SUCCESS(st)) LOG("report delivery failed %08X", st);
     WdfRequestComplete(r, st);
+    return NT_SUCCESS(st);
 }
 
 VOID NtPoll(WDFTIMER t)
 {
-    PDEV_CTX c = GetCtx(WdfTimerGetParentObject(t));
+    UNREFERENCED_PARAMETER(t);   /* unused since 18 Dec (poll thread) */
+}
+
+/* pipa (18 Dec): contact tracking.
+ * - a contact missing from ONE read is kept (last position, tip=1): one dropped frame no longer
+ *   ends a drag; missing twice -> lifted (tip=0) at its LAST position (was: all-up at x=y=0, and a
+ *   single finger leaving a multi-finger touch was never reported up)
+ * - a report hidclass had no read pending for is not lost: lifts stay queued until delivered */
+static VOID NtLoadTouchFw(PDEV_CTX c);
+static LONG NtPollOnce(PDEV_CTX c)
+{
     UCHAR d[POINT_DATA_LEN + PEN_DATA_LEN + 1] = { 0 };
     TOUCH_REPORT rep;
-    ULONG i, n = 0;
+    CONTACT cur[MAX_CONTACTS], keep[MAX_CONTACTS];
+    UCHAR keepMiss[MAX_CONTACTS];
+    ULONG i, j, n = 0, nk = 0, out = 0;
     static ULONG rdfail;
     NTSTATUS rs;
-    if (!c->fwOk || !c->se) { LOG("poll: stopped (fwOk=%d se=%p)", c->fwOk, c->se); return; }
-    c->hbPolls++;
-    rs = NvtRead(c, EVENT_BUF_ADDR, d, POINT_DATA_LEN + PEN_DATA_LEN);
-    if (!NT_SUCCESS(rs)) { c->hbFail++; if (++rdfail <= 5) LOG("poll: read failed %08X", rs); goto rearm; }
-    c->hbReads++;
-    {   /* Drop-out recovery: the NT36532 is flash-less. If it resets (ESD, rail glitch) it loses its firmware and
-           the event buffer reads the 0x77 ESD/reset pattern. After ~1 s of that, re-download the
-           firmware (at most once every 10 s). */
-        ULONG k, wdt = 1, e77 = 1; LARGE_INTEGER now;   /* all-0xFF is NOT a failure: it is the normal idle
-                                                          buffer once a finger has been seen (touches keep coming) */
-        for (k = 0; k < 8; k++) { if (d[k] != 0x77) e77 = 0; }
-        /* 2026-12-04: firmware watchdog reset. After a WDT reset the (flash-less) NT36532 has no firmware and the
-           event buffer reads 0xFD/0xFE. Seen in 76 debug sessions: once the heartbeat shows FD, touch never comes
-           back until reboot. Same check as Novatek's nvt_wdt_fw_recovery (point_data[1..6] == our d[0..5]). */
-        for (k = 0; k < 6; k++) { if (d[k] != 0xFD && d[k] != 0xFE) wdt = 0; }
-        if (e77 || wdt) c->deadPolls++; else c->deadPolls = 0;
-        KeQuerySystemTimePrecise(&now);
-        if (c->deadPolls >= 50 && now.QuadPart - c->lastRecover > 100000000LL) {
-            c->lastRecover = now.QuadPart; c->recoveries++;
-            LOG("recover #%lu: controller not answering (%s for %lu polls) - re-downloading firmware",
-                c->recoveries, wdt ? "WDT reset pattern 0xFD/0xFE" : "ESD pattern 0x77", c->deadPolls);
-            {                          /* release any finger the OS still thinks is down */
-                ULONG m = 0;
-                RtlZeroMemory(&rep, sizeof(rep)); rep.rid = RID_TOUCH;
-                for (k = 0; k < 10 && m < MAX_CONTACTS; k++)
-                    if (c->down[k]) { rep.c[m].cid = (UCHAR)k; rep.c[m].x = c->lx[k]; rep.c[m].y = c->ly[k]; m++; c->down[k] = 0; }
-                if (m) { rep.count = (UCHAR)m; c->scan = (USHORT)(c->scan + 200); rep.scan = c->scan; SendReport(c, &rep); }
-                c->lastFingers = 0;
-            }
-            BringUp(c);
-            LOG("recover #%lu: %s", c->recoveries, c->fwOk ? "firmware reloaded, polling resumes" : "FAILED (will retry)");
-            if (!c->fwOk) { c->fwOk = TRUE; c->deadPolls = 0; }   /* keep polling so a later retry can happen */
-            goto rearm;
+    if (!c->se) return -1;
+    if (!c->fwOk) {                 /* a failed download is retried every 5 s */
+        if (KeQueryInterruptTime() - c->wdtLast > 50000000ULL) {
+            g_d[13]++; NtLoadTouchFw(c); c->wdtLast = KeQueryInterruptTime(); NtDiagFlush(c);
         }
+        return 0;
     }
-    {   /* heartbeat every ~10 s: shows whether polling, the SPI reads, the controller and the HID reader are alive */
-        static LARGE_INTEGER last; LARGE_INTEGER now; KeQuerySystemTimePrecise(&now);
-        if (now.QuadPart - last.QuadPart > 100000000LL) {
-            ULONG k, same77 = 1, sameFF = 1, zero = 1, fd = 1;
-            for (k = 1; k < 8; k++) { if (d[k] != 0x77) same77 = 0; if (d[k] != 0xFF) sameFF = 0; if (d[k]) zero = 0; }
-            for (k = 0; k < 6; k++) { if (d[k] != 0xFD && d[k] != 0xFE) fd = 0; }
-            LOG("hb: polls=%lu reads=%lu fail=%lu touches=%lu reports=%lu lifts=%lu dropped(no HID read)=%lu raw=%02X %02X %02X %02X %02X %02X %02X %02X%s%s%s%s recov=%lu",
-                c->hbPolls, c->hbReads, c->hbFail, c->hbTouch, c->hbReports, c->hbLift, c->hbDropped,
-                d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
-                same77 ? " [ESD/reset pattern 0x77]" : "", sameFF ? " [all FF: idle]" : "", zero ? " [zeros]" : "",
-                fd ? " [WDT reset pattern FD/FE]" : "", c->recoveries);
-            last = now;
-            c->hbPolls = c->hbReads = c->hbFail = c->hbTouch = c->hbReports = c->hbDropped = c->hbLift = 0;
+    g_d[5]++;
+    rs = NvtRead(c, EVENT_BUF_ADDR, d, POINT_DATA_LEN + PEN_DATA_LEN);
+    if (NT_SUCCESS(rs)) { g_d[6]++; RtlCopyMemory(&g_d[14], d, 4); RtlCopyMemory(&g_d[16], d + 4, 4); }
+    else { g_d[7]++; g_d[8] = (ULONG)rs; }
+    if (!NT_SUCCESS(rs)) { if (++rdfail <= 5) LOG("poll: read failed %08X", rs); return (LONG)c->trkN; }
+    /* firmware watchdog tripped (Android nvt_wdt_fw_recovery): the event buffer reads all FD or all FE.
+     * The chip stays like this until the firmware is downloaded again. */
+    /* byte 0 can read FF while the rest is FD (seen 26 Dec after a standby), so start at 1 like Android */
+    for (i = 2; i < 6 && d[i] == d[1]; i++) ;
+    if (i == 6 && (d[1] == 0xFD || d[1] == 0xFE)) {
+        if (++c->wdtCnt >= 3 && KeQueryInterruptTime() - c->wdtLast > 20000000ULL) {
+            c->wdtCnt = 0; g_d[13]++;
+            LOG("firmware watchdog (%02X), reloading", d[1]);
+            NtLoadTouchFw(c);
+            c->wdtLast = KeQueryInterruptTime();
+        }
+        return (LONG)c->trkN;
+    }
+    c->wdtCnt = 0;
+    for (i = 0; i < 10 && n < MAX_CONTACTS; i++) {
+        ULONG p = 6 * i, id = d[p] >> 3, stt = d[p] & 7;
+        if (id == 0 || id > 10) continue;
+        if (stt == 1 || stt == 2) {
+            ULONG x = (d[p + 1] << 8) | d[p + 2], y = (d[p + 3] << 8) | d[p + 4];
+            BOOLEAN dup = FALSE;
+            if (x > LX + 200 || y > LY + 200) continue;   /* junk */
+            if (x > LX) x = LX;                            /* edge contacts can read 18000/28800: clamp, don't drop */
+            if (y > LY) y = LY;
+            for (j = 0; j < n; j++) if (cur[j].cid == (UCHAR)(id - 1)) dup = TRUE;
+            if (dup) continue;
+            cur[n].tip = 1; cur[n].cid = (UCHAR)(id - 1); cur[n].x = (USHORT)x; cur[n].y = (USHORT)y;
+            n++;
         }
     }
     RtlZeroMemory(&rep, sizeof(rep));
     rep.rid = RID_TOUCH;
-    {   /* 2026-11-28 touch drop-out fix: previously a contact that disappeared while another finger stayed down
-           (or was dropped as junk) never got a tip=0 report, so Windows kept it "down" forever. Once enough
-           ghost contacts piled up, Windows stopped taking touch input until reboot. Now: dedupe IDs, and every
-           contact that was down last time and is gone now is reported once with tip=0 at its last position. */
-        UCHAR cur[10] = { 0 }; ULONG k;
-        for (i = 0; i < 10; i++) {
-            ULONG p = 6 * i, id = d[p] >> 3, stt = d[p] & 7, cid;
-            if (id == 0 || id > 10) continue;
-            cid = id - 1;
-            if ((stt == 1 || stt == 2) && !cur[cid] && n < MAX_CONTACTS) {
-                ULONG x = (d[p + 1] << 8) | d[p + 2], y = (d[p + 3] << 8) | d[p + 4];
-                if (x > LX + 200 || y > LY + 200) continue;   /* junk (a down contact then gets lifted below) */
-                if (x > LX) x = LX;                            /* edge contacts can read 18000/28800: clamp */
-                if (y > LY) y = LY;
-                rep.c[n].tip = 1; rep.c[n].cid = (UCHAR)cid; rep.c[n].x = (USHORT)x; rep.c[n].y = (USHORT)y;
-                cur[cid] = 1; c->lx[cid] = (USHORT)x; c->ly[cid] = (USHORT)y;
-                n++;
-            }
-        }
-        k = n;
-        for (i = 0; i < 10 && k < MAX_CONTACTS; i++) {
-            if (c->down[i] && !cur[i]) {
-                rep.c[k].tip = 0; rep.c[k].cid = (UCHAR)i; rep.c[k].x = c->lx[i]; rep.c[k].y = c->ly[i];
-                k++; c->hbLift++;
-            }
-        }
-        for (i = 0; i < 10; i++) c->down[i] = cur[i];
-        if (k) {
-            c->scan = (USHORT)(c->scan + 200);   /* 20 ms in 100 us units */
-            rep.scan = c->scan;
-            rep.count = (UCHAR)k;
-            SendReport(c, &rep);
+    for (i = 0; i < n; i++) {                 /* present now: tip 1 */
+        rep.c[out++] = cur[i];
+        keep[nk] = cur[i]; keepMiss[nk] = 0; nk++;
+    }
+    for (i = 0; i < c->trkN; i++) {           /* tracked but not in this read */
+        BOOLEAN seen = FALSE;
+        for (j = 0; j < n; j++) if (cur[j].cid == c->trk[i].cid) seen = TRUE;
+        if (seen || out >= MAX_CONTACTS) continue;
+        if (c->trk[i].tip && c->trkMiss[i] < 1) {   /* first miss: hold it */
+            rep.c[out++] = c->trk[i];
+            keep[nk] = c->trk[i]; keepMiss[nk] = (UCHAR)(c->trkMiss[i] + 1); nk++;
+        } else {                                     /* lifted: tip 0 at the last position */
+            rep.c[out] = c->trk[i]; rep.c[out].tip = 0; out++;
+            keep[nk] = c->trk[i]; keep[nk].tip = 0; keepMiss[nk] = 0xFF; nk++;   /* until delivered */
         }
     }
-    if (n) c->hbTouch++;
-    for (i = 0; i < n; i++) c->lastCid[i] = rep.c[i].cid;
-    c->lastFingers = n;
-rearm:
-    if (c->polling) WdfTimerStart(t, WDF_REL_TIMEOUT_IN_MS(n ? 10 : 20));
-    else LOG("poll: polling flag cleared - timer not re-armed");
+    if (out) {
+        c->scan = (USHORT)(KeQueryInterruptTime() / 1000u);   /* real time, 100 us units */
+        rep.scan = c->scan;
+        rep.count = (UCHAR)out;
+        BOOLEAN sent = SendReport(c, &rep);
+        g_d[9]++; g_d[sent ? 10 : 11]++;
+        if (sent) {                           /* delivered: lifted contacts are done */
+            for (i = 0, j = 0; i < nk; i++) if (keepMiss[i] != 0xFF) { keep[j] = keep[i]; keepMiss[j] = keepMiss[i]; j++; }
+            nk = j;
+        }
+    }
+    for (i = 0; i < nk; i++) { c->trk[i] = keep[i]; c->trkMiss[i] = keepMiss[i]; }
+    c->trkN = nk;
+    return (LONG)nk;
+}
+
+static VOID NtWatchdog(PDEV_CTX c);
+
+/* pipa (26 Dec): with the screen off the chip loses its firmware, and the watchdogs then
+ * downloaded it again and again (CPU busy all through standby). Stop touching the chip while the
+ * display is off, and check it once when the display is back. */
+static const GUID NtConsoleDisplayState = /* GUID_CONSOLE_DISPLAY_STATE */
+    { 0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 } };
+
+static NTSTATUS NtDisplayState(LPCGUID guid, PVOID value, ULONG length, PVOID context)
+{
+    PDEV_CTX c = (PDEV_CTX)context;
+    ULONG state;
+    UNREFERENCED_PARAMETER(guid);
+    if (!value || length < sizeof(ULONG)) return STATUS_SUCCESS;
+    state = *(ULONG *)value;                 /* 0 off, 1 on, 2 dimmed */
+    if (!state) {
+        c->offSince = KeQueryInterruptTime();
+        if (!InterlockedExchange(&c->displayOff, 1)) LOG("display off - touch paused (state %lu)", state);
+    } else if (InterlockedExchange(&c->displayOff, 0)) {
+        InterlockedExchange(&c->resume, 1);
+        LOG("display on - touch resumed (state %lu)", state);
+    }
+    KeSetEvent(&c->wake, 0, FALSE);
+    return STATUS_SUCCESS;
+}
+
+static ULONG NtSleepDelay(VOID)
+{
+    RTL_QUERY_REGISTRY_TABLE q[2] = { 0 }; ULONG v = 0, def = 0;
+    q[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK; q[0].Name = L"SleepAfterSec";
+    q[0].EntryContext = &v; q[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD;
+    q[0].DefaultData = &def; q[0].DefaultLength = 4;
+    if (!NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_SERVICES, L"nt36532spi\\Parameters", q, NULL, NULL))) return 0;
+    return v;
+}
+/* Poll thread, pollLock held, display off. 0 = off (default). */
+static VOID NtSleepChip(PDEV_CTX c)
+{
+    UCHAR b[6] = { 0 }, cmd = 0x11, s[4];
+    LARGE_INTEGER w;
+    ULONG sec;
+    if (c->slept || !c->fwOk || !c->offSince) return;
+    sec = NtSleepDelay();
+    if (!sec || KeQueryInterruptTime() - c->offSince < (ULONGLONG)sec * 10000000ULL) return;
+    c->slept = 1;
+    c->sl[0]++; c->sl[5] = sec;
+    NvtRead(c, EVENT_BUF_ADDR | EV_RESET_COMPLETE, b, 5);
+    c->sl[1] = (ULONG)b[0] | ((ULONG)b[1] << 8) | ((ULONG)b[2] << 16) | ((ULONG)b[3] << 24);
+    NvtSetPage(c, EVENT_BUF_ADDR | EV_HOST_CMD);
+    c->sl[2] = (ULONG)NvtWriteRaw(c, EV_HOST_CMD, &cmd, 1, s);
+    w.QuadPart = -10000000LL;
+    KeDelayExecutionThread(KernelMode, FALSE, &w);
+    RtlZeroMemory(b, sizeof(b));
+    NvtRead(c, EVENT_BUF_ADDR | EV_RESET_COMPLETE, b, 5);
+    c->sl[3] = (ULONG)b[0] | ((ULONG)b[1] << 8) | ((ULONG)b[2] << 16) | ((ULONG)b[3] << 24);
+    RtlCreateRegistryKey(RTL_REGISTRY_SERVICES, L"nt36532spi\\Diag");
+    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"nt36532spi\\Diag", L"Sleep", REG_BINARY, c->sl, sizeof(c->sl));
+}
+
+/* Called by the poll thread with pollLock held, first pass after the display is back. */
+static VOID NtResume(PDEV_CTX c)
+{
+    UCHAR b[6] = { 0 };
+    NTSTATUS rs;
+    c->trkN = 0; c->dead = 0; c->wdtCnt = 0;
+    rs = NvtRead(c, EVENT_BUF_ADDR | EV_RESET_COMPLETE, b, 5);
+    if (c->slept) {                          /* only a reset ends the deep sleep: reload always */
+        c->slept = 0; c->sl[4]++;
+        b[0] = 0;
+        RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"nt36532spi\\Diag", L"Sleep", REG_BINARY, c->sl, sizeof(c->sl));
+    }
+    if (!c->fwOk || !NT_SUCCESS(rs) || b[0] < RESET_STATE_INIT || b[0] > RESET_STATE_MAX) {
+        LOG("resume: firmware gone (state %02X), reloading", b[0]);
+        NtLoadTouchFw(c);
+    }
+    c->lastCheck = c->wdtLast = KeQueryInterruptTime();
+}
+
+EXT_CALLBACK NtHrTimer;
+VOID NtHrTimer(PEX_TIMER t, PVOID ctx)
+{
+    UNREFERENCED_PARAMETER(t);
+    KeSetEvent(&((PDEV_CTX)ctx)->wake, 0, FALSE);
+}
+
+KSTART_ROUTINE NtPollThread;
+VOID NtPollThread(PVOID ctx)
+{
+    PDEV_CTX c = (PDEV_CTX)ctx;
+    LONG n = 0;
+    LONGLONG due = 0;                       /* next read while touching, 100 ns units */
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    while (!c->stop) {
+        LARGE_INTEGER to;
+        if (c->polling && !c->displayOff) {
+            KeWaitForSingleObject(&c->pollLock, Executive, KernelMode, FALSE, NULL);
+            if (c->polling && InterlockedExchange(&c->resume, 0)) NtResume(c);
+            if (c->polling) NtWatchdog(c);
+            n = c->polling ? NtPollOnce(c) : -1;
+            KeReleaseMutex(&c->pollLock, FALSE);
+        } else {
+            n = -1;
+        }
+        if (c->stop) break;
+        if (n > 0 && c->hrTimer) {          /* touching: fixed 120 Hz cadence to match the panel */
+            LONGLONG now = (LONGLONG)KeQueryInterruptTime();
+            due += 83333;                   /* from the last deadline, so read time does not add up */
+            if (due < now + 20000 || due > now + 83333) due = now + 83333;   /* first touch or overrun */
+            ExSetTimer(c->hrTimer, -(due - now), 0, NULL);
+            KeWaitForSingleObject(&c->wake, Executive, KernelMode, FALSE, NULL);
+        } else if (n >= 0) {                /* idle: 20 ms, normal resolution */
+            to.QuadPart = (n > 0) ? -80000LL : -200000LL;
+            KeWaitForSingleObject(&c->wake, Executive, KernelMode, FALSE, &to);
+        } else if (c->polling && c->displayOff && !c->slept) {
+            to.QuadPart = -100000000LL;     /* 10 s: is it time for the chip's deep sleep? */
+            KeWaitForSingleObject(&c->wake, Executive, KernelMode, FALSE, &to);
+            if (!c->stop) {
+                KeWaitForSingleObject(&c->pollLock, Executive, KernelMode, FALSE, NULL);
+                if (c->polling && c->displayOff) NtSleepChip(c);
+                KeReleaseMutex(&c->pollLock, FALSE);
+            }
+        } else {                            /* not polling: sleep until D0 entry wakes us */
+            KeWaitForSingleObject(&c->wake, Executive, KernelMode, FALSE, NULL);
+        }
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static VOID NtThreadStart(PDEV_CTX c)
+{
+    HANDLE h; NTSTATUS st;
+    if (c->thread) return;
+    if (!c->hrTimer) {
+        c->hrTimer = ExAllocateTimer(NtHrTimer, c, EX_TIMER_HIGH_RESOLUTION);
+        if (!c->hrTimer) LOG("high-resolution timer not available - 20 ms polling");
+    }
+    c->stop = 0;
+    st = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, NULL, NULL, NULL, NtPollThread, c);
+    if (!NT_SUCCESS(st)) { LOG("poll thread create failed %08X", st); return; }
+    ObReferenceObjectByHandle(h, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&c->thread, NULL);
+    ZwClose(h);
+    LOG("poll thread started (120 Hz while touching)");
+}
+
+static VOID NtThreadStop(PDEV_CTX c)
+{
+    if (c->thread) {
+        c->stop = 1;
+        KeSetEvent(&c->wake, 0, FALSE);
+        KeWaitForSingleObject(c->thread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(c->thread);
+        c->thread = NULL;
+    }
+    if (c->hrTimer) { ExDeleteTimer(c->hrTimer, TRUE, TRUE, NULL); c->hrTimer = NULL; }
+}
+
+/* stop hardware access: after this returns no poll is running and none starts */
+static VOID NtPollQuiesce(PDEV_CTX c)
+{
+    c->polling = FALSE;
+    KeWaitForSingleObject(&c->pollLock, Executive, KernelMode, FALSE, NULL);
+    KeReleaseMutex(&c->pollLock, FALSE);
+}
+
+static VOID NtLoadTouchFw(PDEV_CTX c)
+{
+    static const PCWSTR files[] = { L"\\SystemRoot\\System32\\drivers\\nt36532_csot.bin", L"\\SystemRoot\\System32\\drivers\\nt36532_tianma.bin" };
+    ULONG i; NTSTATUS st;
+    for (i = 0; i < RTL_NUMBER_OF(files) ; i++) {
+        UCHAR *fw = NULL; ULONG len = 0;
+        st = LoadFile(files[i], &fw, &len);
+        LOG("firmware %ws st=%08X len=%lu", files[i], st, len);
+        if (!NT_SUCCESS(st)) continue;
+        st = Download(c, fw, len);
+        ExFreePool(fw);
+        LOG("download %ws -> %08X", files[i], st);
+        g_d[19] = (ULONG)st;
+        if (NT_SUCCESS(st)) { c->fwOk = TRUE; break; }
+    }
+}
+
+/* pipa (25 Dec): touch died after some time. Once a second, check the firmware is still running
+ * (reset state A0..AF); if it is gone twice in a row, download it again. */
+static VOID NtWatchdog(PDEV_CTX c)
+{
+    UCHAR b[6] = { 0 };
+    ULONGLONG now = KeQueryInterruptTime();
+    if (!c->fwOk || now - c->lastCheck < 10000000ULL) return;
+    c->lastCheck = now;
+    NtDiagFlush(c);
+    NTSTATUS rs = NvtRead(c, EVENT_BUF_ADDR | EV_RESET_COMPLETE, b, 5);
+    g_d[12] = (ULONG)b[0] | ((ULONG)b[1] << 8) | ((ULONG)b[2] << 16) | (NT_SUCCESS(rs) ? 0u : 0xFF000000u);
+    if (NT_SUCCESS(rs) &&
+        b[0] >= RESET_STATE_INIT && b[0] <= RESET_STATE_MAX) { c->dead = 0; return; }
+    if (++c->dead < 2) return;
+    c->dead = 0;
+    g_d[13]++;
+    LOG("watchdog: firmware gone (state %02X %02X %02X), reloading", b[0], b[1], b[2]);
+    NtLoadTouchFw(c);          /* fwOk stays TRUE, so a failed reload is retried */
+    c->lastCheck = KeQueryInterruptTime() + 40000000ULL;   /* at least 5 s before the next check */
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
@@ -638,6 +877,8 @@ NTSTATUS NtDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&a, DEV_CTX);
     st = WdfDeviceCreate(&init, &a, &dev);
     if (!NT_SUCCESS(st)) return st;
+    KeInitializeEvent(&GetCtx(dev)->wake, SynchronizationEvent, FALSE);
+    KeInitializeMutex(&GetCtx(dev)->pollLock, 0);
     WDF_TIMER_CONFIG_INIT(&tc, NtPoll);   /* passive timers cannot be periodic: one-shot, re-armed in NtPoll */
     tc.AutomaticSerialization = FALSE;
     WDF_OBJECT_ATTRIBUTES_INIT(&ta);
@@ -675,14 +916,21 @@ NTSTATUS NtPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
             LOG("SE mem %I64X len %lX mapped=%p", r->u.Memory.Start.QuadPart, c->seLen, c->se);
         }
     }
+    if (c->se && !c->displayNotify) {
+        NTSTATUS st = PoRegisterPowerSettingCallback(WdfDeviceWdmGetDeviceObject(dev), &NtConsoleDisplayState,
+                                                     NtDisplayState, c, &c->displayNotify);
+        if (!NT_SUCCESS(st)) { c->displayNotify = NULL; LOG("display state callback failed %08X", st); }
+    }
     return STATUS_SUCCESS;
 }
 
 NTSTATUS NtRelease(WDFDEVICE dev, WDFCMRESLIST xl)
 {
     PDEV_CTX c = GetCtx(dev); UNREFERENCED_PARAMETER(xl);
-    c->polling = FALSE;
-    if (c->poll) WdfTimerStop(c->poll, TRUE);
+    if (c->displayNotify) { PoUnregisterPowerSettingCallback(c->displayNotify); c->displayNotify = NULL; }
+    c->displayOff = 0;
+    NtPollQuiesce(c);
+    NtThreadStop(c);
     if (c->se) { MmUnmapIoSpace(c->se, c->seLen); c->se = NULL; }
     return STATUS_SUCCESS;
 }
@@ -691,36 +939,46 @@ NTSTATUS NtD0Exit(WDFDEVICE dev, WDF_POWER_DEVICE_STATE target)
 {
     PDEV_CTX c = GetCtx(dev);
     LOG("D0 exit -> D%d (polling stops)", (int)target - 1);
-    c->polling = FALSE;
-    if (c->poll) WdfTimerStop(c->poll, TRUE);
+    NtPollQuiesce(c);
+    g_d[4]++; NtDiagFlush(c);
     return STATUS_SUCCESS;
 }
 
-/* Full controller bring-up: GENI init, chip id, firmware download, reset state, FW info.
-   Used at D0 entry and by the drop-out recovery in NtPoll. Returns with c->fwOk set on success. */
-static VOID BringUp(PDEV_CTX c)
+NTSTATUS NtD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
 {
-    static const PCWSTR files[] = { L"\\SystemRoot\\System32\\drivers\\nt36532_csot.bin", L"\\SystemRoot\\System32\\drivers\\nt36532_tianma.bin" };
-    UCHAR b[40]; ULONG i; NTSTATUS st;
-    c->fwOk = FALSE;
-    if (!NT_SUCCESS(GeniInit(c))) return;
+    PDEV_CTX c = GetCtx(dev);
+    UCHAR b[40]; NTSTATUS st;
+    LOG("D0 entry (from D%d)", (int)prev - 1);
+    if (!c->se) return STATUS_SUCCESS;
+    g_d[0]++;
+    st = GeniInit(c); g_d[1] = (ULONG)st; NtDiagFlush(c);
+    if (!NT_SUCCESS(st)) return STATUS_SUCCESS;            /* never fail start during bring-up */
     c->inited = TRUE;
     RtlZeroMemory(b, sizeof(b));
-    st = NvtRead(c, 0x1FB104, b, 7);
-    LOG("chip id @1FB104 st=%08X: %02X %02X %02X %02X %02X %02X %02X", st, b[0], b[1], b[2], b[3], b[4], b[5], b[6]);
-    if (b[3] != 0x32 || b[4] != 0x65 || b[5] != 0x03) { LOG("not an NT36532 - stop"); return; }
-
-    for (i = 0; i < RTL_NUMBER_OF(files) && !c->fwOk; i++) {
-        UCHAR *fw = NULL; ULONG len = 0;
-        st = LoadFile(files[i], &fw, &len);
-        LOG("firmware %ws st=%08X len=%lu", files[i], st, len);
-        if (!NT_SUCCESS(st)) continue;
-        st = Download(c, fw, len);
-        ExFreePool(fw);
-        LOG("download %ws -> %08X", files[i], st);
-        if (NT_SUCCESS(st)) c->fwOk = TRUE;
+    /* a hung chip answers FE FE FE until it is reset: try the bootloader reset, then eng reset first */
+    for (ULONG a = 0; a < 6; a++) {
+        LARGE_INTEGER w; w.QuadPart = -500000LL;   /* 50 ms */
+        if (a) {
+            if (a >= 3) { NvtWriteAddr(c, 0x7FFF80, 0x5A); KeDelayExecutionThread(KernelMode, FALSE, &w); }
+            NvtWriteAddr(c, SWRST_N8_ADDR, 0x69);
+            NvtWriteAddr(c, SWRST_SIF_ADDR, 0x69);   /* reset address used by the vendor/XNU path on NT36532 */
+            KeDelayExecutionThread(KernelMode, FALSE, &w);
+        }
+        RtlZeroMemory(b, sizeof(b));
+        st = NvtRead(c, 0x1FB104, b, 7);
+        LOG("chip id @1FB104 try %lu st=%08X: %02X %02X %02X %02X %02X %02X %02X", a, st, b[0], b[1], b[2], b[3], b[4], b[5], b[6]);
+        g_d[2] = ((ULONG)b[3] << 16) | ((ULONG)b[4] << 8) | b[5]; g_d[18] = a; g_d[19] = (ULONG)b[0] | ((ULONG)b[1] << 8) | ((ULONG)b[2] << 16) | ((ULONG)b[6] << 24);
+        NtDiagFlush(c);
+        if (b[3] == 0x32 && b[4] == 0x65 && b[5] == 0x03) break;
     }
-    if (!c->fwOk) return;
+    if ((b[3] != 0x32 || b[4] != 0x65 || b[5] != 0x03) && b[3] != 0xFD && b[3] != 0xFE) {
+        LOG("not an NT36532 - stop"); return STATUS_SUCCESS;   /* FD/FE: crashed firmware, download anyway */
+    }
+
+    c->fwOk = FALSE;           /* the chip loses its firmware whenever it is reset or unpowered */
+    NtLoadTouchFw(c);
+    NtDiagFlush(c);
+    if (!c->fwOk) { c->wdtLast = KeQueryInterruptTime(); c->polling = TRUE; NtThreadStart(c); KeSetEvent(&c->wake, 0, FALSE); return STATUS_SUCCESS; }
 
     CheckResetState(c, RESET_STATE_REK, 50);
     RtlZeroMemory(b, sizeof(b));
@@ -728,19 +986,10 @@ static VOID BringUp(PDEV_CTX c)
     c->absX = (USHORT)((b[4] << 8) | b[5]); c->absY = (USHORT)((b[6] << 8) | b[7]);
     LOG("fw info: ver=%02X ~ver=%02X x_num=%u y_num=%u abs_x=%u abs_y=%u buttons=%u cascade=%u",
         b[0], b[1], b[2], b[3], c->absX, c->absY, b[10], b[33] & 1);
-    c->lastFingers = 0; c->logBudget = 0; c->deadPolls = 0;
-    RtlZeroMemory(c->down, sizeof(c->down));
-}
-
-NTSTATUS NtD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
-{
-    PDEV_CTX c = GetCtx(dev);
-    LOG("D0 entry (from D%d)", (int)prev - 1);
-    if (!c->se) return STATUS_SUCCESS;
-    BringUp(c);                        /* never fail start during bring-up */
-    if (!c->fwOk) return STATUS_SUCCESS;
+    c->lastFingers = 0; c->logBudget = 0; c->trkN = 0;
     c->polling = TRUE;
-    if (c->poll) WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(200));
-    LOG("polling started - touch the screen (hb build)");
+    NtThreadStart(c);
+    KeSetEvent(&c->wake, 0, FALSE);
+    LOG("polling started - touch the screen");
     return STATUS_SUCCESS;
 }

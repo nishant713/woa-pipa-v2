@@ -1,0 +1,151 @@
+From c408db390116111726e095a84ab4f85ed7eea84e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 14:50:55 +0530
+Subject: [PATCH 12/21] 1.0.0.110: stop INTF1/INTF2 timing engines while the
+ panel is off (ScreenOffStopsScanout)
+
+---
+ kmd/src/disp.c | 78 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 78 insertions(+)
+
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index 228b66e..dc3b7bb 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -571,6 +571,7 @@ static ULONG                    g_Tgt0LastScaledSrcW = 0u;
+ static ULONG                    g_Tgt0LastScaledSrcH = 0u;
+ 
+ static VOID DispExitLowPower(VOID);
++static VOID DispPipaScanout(BOOLEAN On);
+ static VOID DispEnterLowPower(VOID);
+ 
+ /* Mainline Linux ktz8866.c BACKLIGHT_SCALE_LINEAR mapping (100..2047):
+@@ -4188,6 +4189,7 @@ VOID DispStop(VOID)
+     if (!g_DispStarted) {
+         return;
+     }
++    DispPipaScanout(TRUE);
+     if (g_DispPowerCbReg != NULL) {
+         (void)PoUnregisterPowerSettingCallback(g_DispPowerCbReg);
+         g_DispPowerCbReg = NULL;
+@@ -6842,6 +6844,7 @@ static ULONG DispPanelScanoutLocked(VOID)
+ 
+ VOID DispSystemDisplayEnable(VOID)
+ {
++    DispPipaScanout(TRUE);
+     /* Called at HIGH_LEVEL during Windows BugCheck (DxgkDdiSystemDisplayEnable) with other CPUs
+      * halted: never block on any mutex/spinlock, and revert MDP VIG0/VIG1 from zero-copy direct
+      * scanout back to the GOP splash framebuffer (0xb8000000) so the BSOD screen is visible! */
+@@ -7897,6 +7900,76 @@ static LONG DispSetPanelBlank(LONG Blank)
+     return wasBlank;
+ }
+ 
++/* pipa 1.0.0.110: stop the INTF_1 / INTF_2 (DSI0/DSI1) timing engines while the panel is off, so the
++ * DPU stops fetching from DDR and no video goes over DSI.  Restarted before anything draws again.
++ * Parameters\ScreenOffStopsScanout = 0 turns it off (read at every screen off). */
++static volatile UCHAR *g_PipaIntfCtl[2];          /* INTF_1 0x0AE6B800 (master), INTF_2 0x0AE6C000 */
++static ULONG           g_PipaIntfSaved[2];
++static volatile LONG   g_PipaScanoutStopped;
++
++static BOOLEAN DispPipaScanoutAllowed(VOID)
++{
++    UNICODE_STRING keyPath, valName;
++    OBJECT_ATTRIBUTES oa;
++    HANDLE hKey = NULL;
++    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
++    ULONG retLen = 0u;
++    BOOLEAN on = TRUE;
++
++    RtlInitUnicodeString(&keyPath, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\Adreno650\\Parameters");
++    InitializeObjectAttributes(&oa, &keyPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
++    if (!NT_SUCCESS(ZwOpenKey(&hKey, KEY_READ, &oa)) || hKey == NULL) return on;
++    RtlInitUnicodeString(&valName, L"ScreenOffStopsScanout");
++    if (NT_SUCCESS(ZwQueryValueKey(hKey, &valName, KeyValuePartialInformation, buf, sizeof(buf), &retLen))) {
++        KEY_VALUE_PARTIAL_INFORMATION *kv = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
++        if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG)) on = (BOOLEAN)(*(ULONG *)kv->Data != 0u);
++    }
++    ZwClose(hKey);
++    return on;
++}
++
++static VOID DispPipaScanout(BOOLEAN On)
++{
++    LARGE_INTEGER wait;
++    ULONG i;
++    wait.QuadPart = -400000LL;                       /* 40 ms: the running frame finishes */
++
++    if (!PIPA_PORT) return;
++    if (On) {
++        if (InterlockedExchange(&g_PipaScanoutStopped, 0) == 0) return;
++        for (i = 2u; i-- > 0u;) {                    /* slave first, then master */
++            if ((g_PipaIntfSaved[i] & 1u) != 0u) MmioW32(g_PipaIntfCtl[i], DPU_INTF_TIMING_EN, g_PipaIntfSaved[i]);
++        }
++        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
++            KeDelayExecutionThread(KernelMode, FALSE, &wait);
++            LogPrint("pipa: scanout restarted, frame=%u line=%u\n",
++                     MmioR32(g_PipaIntfCtl[0], 0x0ACu), MmioR32(g_PipaIntfCtl[0], DPU_INTF_LINE_COUNT_REG));
++        }
++        return;
++    }
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || g_PipaScanoutStopped != 0 || !DispPipaScanoutAllowed()) return;
++    for (i = 0u; i < 2u; i++) {
++        if (g_PipaIntfCtl[i] == NULL) {
++            PHYSICAL_ADDRESS pa;
++            pa.QuadPart = SM8250_MDSS_BASE_PA + (i == 0u ? 0x6B800ULL : 0x6C000ULL);
++            g_PipaIntfCtl[i] = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x400u, PAGE_READWRITE | PAGE_NOCACHE);
++            if (g_PipaIntfCtl[i] == NULL) return;
++        }
++        g_PipaIntfSaved[i] = MmioR32(g_PipaIntfCtl[i], DPU_INTF_TIMING_EN);
++    }
++    if ((g_PipaIntfSaved[0] & 1u) == 0u) {
++        LogPrint("pipa: scanout not stopped, INTF1 en=0x%x INTF2 en=0x%x\n", g_PipaIntfSaved[0], g_PipaIntfSaved[1]);
++        return;
++    }
++    InterlockedExchange(&g_PipaScanoutStopped, 1);
++    for (i = 0u; i < 2u; i++) {
++        if ((g_PipaIntfSaved[i] & 1u) != 0u) MmioW32(g_PipaIntfCtl[i], DPU_INTF_TIMING_EN, 0u);
++    }
++    KeDelayExecutionThread(KernelMode, FALSE, &wait);
++    LogPrint("pipa: scanout stopped, INTF1 en=0x%x INTF2 en=0x%x line=%u\n", g_PipaIntfSaved[0],
++             g_PipaIntfSaved[1], MmioR32(g_PipaIntfCtl[0], DPU_INTF_LINE_COUNT_REG));
++}
++
+ static VOID DispEnterLowPower(VOID)
+ {
+     KIRQL irql;
+@@ -7967,6 +8040,7 @@ static NTSTATUS DispConsoleDisplayCb(LPCGUID SettingGuid, PVOID Value, ULONG Val
+         DispEnterLowPower();
+     } else {
+         LogPrint("disp: ConsoleDisplay ON(%u) -> exiting low power\n", st);
++        DispPipaScanout(TRUE);
+         DispExitLowPower();
+     }
+     return STATUS_SUCCESS;
+@@ -8019,11 +8093,13 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps)
+                     DpStopVideoStream();
+                 }
+                 DispEnterLowPower();
++                DispPipaScanout(FALSE);
+             } else if (InterlockedCompareExchange(&g_DpActive, 0, 0) == 0 &&
+                        InterlockedCompareExchange(&g_Tgt1SrcId, 0, 0) < 0) {
+                 /* Only pause VSync / drop GPU to F2 when Target 1 (DP) is NOT active!
+                  * In "Second screen only", Target 0 enters D3 while Target 1 needs live VSync + F0. */
+                 DispEnterLowPower();
++                DispPipaScanout(FALSE);
+             }
+         } else if (InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) < 0 ||
+                    InterlockedCompareExchange(&g_Tgt0Visible, 0, 0) == 0) {
+@@ -8031,8 +8107,10 @@ NTSTATUS DispSetPowerState(ULONG Uid, DEVICE_POWER_STATE Ps)
+              * or explicitly hidden (SetVidPnSourceVisibility vis=0) during S0ix wake:
+              * Windows keeps the panel hidden until CommitVidPn + SetVidPnSourceVisibility(vis=1)
+              * so the pre-sleep desktop never flashes before Lock Screen / LogonUI! */
++            DispPipaScanout(TRUE);
+             DispExitLowPower();
+         } else {
++            DispPipaScanout(TRUE);
+             DispExitLowPower();
+             LONG wasBlank = DispSetPanelBlank(0);
+             g_ShadowDirty = TRUE;
+-- 
+2.43.0
+

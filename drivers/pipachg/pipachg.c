@@ -2,6 +2,9 @@
 // advertises. Nothing else set it under Windows, so the hardware default of 500 mA applied and the
 // tablet drained while plugged in. Touches only USBIN ICL_CFG (0x1370) and CMD_ICL_OVERRIDE (0x1342):
 // no voltage negotiation, no change to charge current, float voltage or JEITA (hardware keeps those).
+// DrainTest=N (26 Dec): suspend USB input (USBIN_CMD_IL 0x1340) for N minutes so the tablet runs from
+// its battery with the cable in. Ends on time, at 25 % battery, at 43 C, on DrainStop=1, shutdown,
+// unload, and every driver start clears it.
 // Services\pipachg\Parameters (re-read every 2 s): Enable (1), MaxMa (2000, range 500..2500).
 // Log: \SystemRoot\pipa-chg.log
 #include <ntddk.h>
@@ -105,6 +108,25 @@ static ULONG Param(PCWSTR name, ULONG def)
     return def;
 }
 
+static VOID ClearParam(PCWSTR name)
+{
+    UNICODE_STRING key = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\pipachg\\Parameters"), v;
+    OBJECT_ATTRIBUTES oa; HANDLE h; ULONG zero = 0;
+    InitializeObjectAttributes(&oa, &key, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&h, KEY_SET_VALUE, &oa))) return;
+    RtlInitUnicodeString(&v, name);
+    (void)ZwSetValueKey(h, &v, 0, REG_DWORD, &zero, sizeof(zero));
+    ZwClose(h);
+}
+
+static BOOLEAN g_suspended;
+static VOID UsbInput(BOOLEAN suspend)
+{
+    NTSTATUS st = SpmiWr(&g_c, 0x1340, suspend ? 1 : 0);
+    if (NT_SUCCESS(st)) g_suspended = suspend;
+    Out("usb input %s, status %08X\r\n", suspend ? "suspended (drain test)" : "restored", st);
+}
+
 static VOID WriteLog(VOID)
 {
     UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\SystemRoot\\pipa-chg.log");
@@ -127,15 +149,70 @@ static VOID Release(STATE *s)
     s->held = FALSE; s->ma = 0;
 }
 
+/* Power record: one line every 5 minutes, appended to \SystemRoot\pipa-power.log (kept across sleep). */
+NTSYSAPI NTSTATUS NTAPI ZwQuerySystemInformation(ULONG Class, PVOID Info, ULONG Length, PULONG ReturnLength);
+typedef struct { LARGE_INTEGER Idle, Kernel, User, Dpc, Interrupt; ULONG Count; } CPUPERF;
+
+typedef struct { ULONGLONG start; LONGLONG sumMa; LONG n, minMa, maxMa; CPUPERF prev[8]; } WINDOW;
+
+static VOID PowerSample(WINDOW *w, BOOLEAN plugged)
+{
+    UCHAR b[2] = { 0 }; CPUPERF now[8]; ULONG i, len = 0, soc = 0, mv = 0, busy = 0, ncpu;
+    ULONGLONG t = KeQueryInterruptTime();
+    CHAR line[200]; LARGE_INTEGER sys, local; TIME_FIELDS tf;
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\SystemRoot\\pipa-power.log");
+    OBJECT_ATTRIBUTES oa; IO_STATUS_BLOCK io; HANDLE h; size_t l = 0;
+
+    if (NT_SUCCESS(Rd(&g_c, 2, 0x41A2, b, 2))) {
+        LONG ma = (LONG)(((LONGLONG)(SHORT)(b[1] << 8 | b[0]) * 488281) / 1000000);
+        if (!w->n || ma < w->minMa) w->minMa = ma;
+        if (!w->n || ma > w->maxMa) w->maxMa = ma;
+        w->sumMa += ma; w->n++;
+    }
+    if (w->start && t - w->start < 3000000000ull) return;        /* 5 minutes */
+    if (NT_SUCCESS(Rd(&g_c, 2, 0x4009, b, 2))) {
+        ULONG raw = b[0] < b[1] ? b[0] : b[1];
+        soc = raw <= 1 ? 0 : ((raw - 1) * 1000 + 126) / 253;
+    }
+    if (NT_SUCCESS(Rd(&g_c, 2, 0x41A0, b, 2))) mv = (ULONG)(((ULONGLONG)(b[1] << 8 | b[0]) * 122070) / 1000000);
+    if (NT_SUCCESS(ZwQuerySystemInformation(8, now, sizeof(now), &len))) {
+        ncpu = len / sizeof(CPUPERF);
+        for (i = 0; i < ncpu && i < 8; i++) {
+            LONGLONG idle = now[i].Idle.QuadPart - w->prev[i].Idle.QuadPart;
+            LONGLONG tot = now[i].Kernel.QuadPart - w->prev[i].Kernel.QuadPart + now[i].User.QuadPart - w->prev[i].User.QuadPart;
+            if (tot > 0 && idle < tot) busy += (ULONG)(((tot - idle) * 1000) / tot);
+            w->prev[i] = now[i];
+        }
+        if (ncpu) busy /= ncpu;
+    }
+    KeQuerySystemTime(&sys); ExSystemTimeToLocalTime(&sys, &local); RtlTimeToTimeFields(&local, &tf);
+    (void)RtlStringCbPrintfA(line, sizeof(line),
+        "%02d-%02d %02d:%02d:%02d soc %lu.%lu%% %lu mV avg %ld mA (min %ld max %ld, + = draining) samples %ld cpu busy %lu.%lu%% plugged %u window %llus\r\n",
+        tf.Month, tf.Day, tf.Hour, tf.Minute, tf.Second, soc / 10, soc % 10, mv,
+        w->n ? (LONG)(w->sumMa / w->n) : 0, w->minMa, w->maxMa, w->n, busy / 10, busy % 10, plugged,
+        w->start ? (t - w->start) / 10000000ull : 0ull);
+    (void)RtlStringCbLengthA(line, sizeof(line), &l);
+    InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (NT_SUCCESS(ZwCreateFile(&h, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+                                FILE_OPEN_IF, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0))) {
+        ZwWriteFile(h, NULL, NULL, NULL, &io, line, (ULONG)l, NULL, NULL);
+        ZwClose(h);
+    }
+    w->start = t; w->sumMa = 0; w->n = 0; w->minMa = w->maxMa = 0;
+}
+
 static VOID Monitor(PVOID context)
 {
     STATE s = { FALSE, 0x0A, 0 };
     ULONG plugged = 0, ticks = 0, drops = 0, raisedAt = 0;
     BOOLEAN hot = FALSE;
+    static WINDOW window;
     LARGE_INTEGER wait;
     UNREFERENCED_PARAMETER(context);
     wait.QuadPart = -20000000ll;
-    Out("pipachg 1 started\r\n");
+    Out("pipachg 2 started\r\n");
+    UsbInput(FALSE);                 /* a drain test must never survive a driver restart */
+    ClearParam(L"DrainTest"); ClearParam(L"DrainStop");
     for (;;) {
         UCHAR rt = 0, misc = 0, sink = 0, apsd = 0, cfg = 0, ovr = 0, b[2] = { 0 };
         ULONG want = 0, max = Param(L"MaxMa", 2000);
@@ -143,6 +220,7 @@ static VOID Monitor(PVOID context)
 
         if (KeWaitForSingleObject(&g_stop, Executive, KernelMode, FALSE, &wait) == STATUS_SUCCESS) break;
         ticks++;
+        PowerSample(&window, plugged != 0);
         if (max < 500) max = 500;
         if (max > 2500) max = 2500;
         ok = NT_SUCCESS(Rd(&g_c, 2, 0x1310, &rt, 1)) && NT_SUCCESS(Rd(&g_c, 2, 0x150B, &misc, 1)) &&
@@ -154,6 +232,40 @@ static VOID Monitor(PVOID context)
         if (NT_SUCCESS(Rd(&g_c, 2, 0x41A2, b, 2)))
             ma = (LONG)(((LONGLONG)(SHORT)(b[1] << 8 | b[0]) * 488281) / 1000000);
         if (temp >= 43) hot = TRUE; else if (temp <= 40) hot = FALSE;
+
+        {   /* drain test */
+            static ULONGLONG until;
+            ULONG mins = Param(L"DrainTest", 0), soc = 0;
+            UCHAR m[2] = { 0 };
+            if (NT_SUCCESS(Rd(&g_c, 2, 0x4009, m, 2))) {
+                ULONG raw = m[0] < m[1] ? m[0] : m[1];
+                soc = raw <= 1 ? 0 : ((raw - 1) * 1000 + 126) / 253;       /* 0.1 % */
+            }
+            if (mins) {
+                ClearParam(L"DrainTest");
+                if (mins > 480) mins = 480;
+                if (soc > 300 && !hot) {
+                    Release(&s);
+                    UsbInput(TRUE);
+                    until = KeQueryInterruptTime() + (ULONGLONG)mins * 600000000ull;
+                    Out("drain test %lu min, battery %lu.%lu%%\r\n", mins, soc / 10, soc % 10);
+                    WriteLog();
+                } else {
+                    Out("drain test refused, battery %lu.%lu%% hot %u\r\n", soc / 10, soc % 10, hot);
+                    WriteLog();
+                }
+            }
+            if (g_suspended) {
+                if (KeQueryInterruptTime() >= until || soc < 250 || hot || Param(L"DrainStop", 0)) {
+                    ClearParam(L"DrainStop");
+                    UsbInput(FALSE);
+                    Out("drain test ended, battery %lu.%lu%% %ld C\r\n", soc / 10, soc % 10, temp);
+                    WriteLog();
+                } else {
+                    continue;        /* leave the input limit alone meanwhile */
+                }
+            }
+        }
 
         if ((rt & 0x10) && !(misc & 0x40)) {
             plugged++;
@@ -185,6 +297,7 @@ static VOID Monitor(PVOID context)
         }
     }
     Release(&s);
+    if (g_suspended) UsbInput(FALSE);
     Out("stopped\r\n");
     WriteLog();
     PsTerminateSystemThread(STATUS_SUCCESS);

@@ -1,3 +1,15 @@
+## 2026-12-25 to 12-28: standby, Bluetooth range, Wi-Fi code 10
+
+- **Bluetooth range fixed**: the antenna switch supply L16A was off in Windows. The 11 Dec note that L16A "did not help"
+  was wrong: that vote was never read back. Details and the Wi-Fi findings: [`WIFI_BLUETOOTH.md`](WIFI_BLUETOOTH.md).
+- **Wi-Fi code 10 on random starts**: the PCIe stream-id table was never filled. Fix tested, not yet in the UEFI.
+- **Standby** ([`STANDBY.md`](STANDBY.md)): real CPU cluster sleep works (opt-in) but saves nothing measurable; the
+  Wi-Fi/Bluetooth chip is the biggest consumer found (about 40 of 132 mA).
+- Touch: firmware reload when the chip's watchdog has fired, optional chip sleep. Backlight follows the GPU driver.
+  Audio, CPU governor and GPU governor poll less when idle. `pipachg` logs drain and can suspend USB input for tests.
+- GPU driver 1.0.0.110 to 1.0.0.119: standby work ([`../gpu/a650`](../gpu/a650)).
+- New low-level tools in [`../tools/hw`](../tools/hw).
+
 ## 2026-12-14 22:30: FRONT CAMERA WORKS in Windows apps; root cause of Chromium's GPU crash found
 
 **Camera** (details: [`CAMERA.md`](CAMERA.md)): the front camera (hi846) streams in Windows.

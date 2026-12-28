@@ -1,0 +1,33 @@
+From 44f7c1c728284be0072a017d78c0eef61943dd04 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 17:27:49 +0530
+Subject: [PATCH 14/21] 1.0.0.112: start the standby logger in compiled code
+ (was inside #if 0)
+
+---
+ kmd/src/disp.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index 4630e24..f9eada2 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -4074,6 +4074,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
+             ZwClose(th);
+         }
+     }
++    if (PIPA_PORT) PipaStandbyStart();
+ #if 0 /* SM8550 MDSS/KTZ8866/DP disabled on SM8250 */
+     DispConnectMdssInterrupt();
+     g_DispStarted = TRUE;
+@@ -4114,7 +4115,6 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
+ 
+     {
+         HANDLE th = NULL;
+-        if (PIPA_PORT) PipaStandbyStart();
+         KeInitializeEvent(&g_BrightKick, SynchronizationEvent, FALSE);
+         KeInitializeEvent(&g_BrightStop, NotificationEvent, FALSE);
+         if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, DispBrightThread, NULL))) {
+-- 
+2.43.0
+

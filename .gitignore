@@ -22,3 +22,7 @@ bt_fw/
 touch_fw/
 logs/
 *.log
+
+# build output
+**/out/
+!gpu/**/out/

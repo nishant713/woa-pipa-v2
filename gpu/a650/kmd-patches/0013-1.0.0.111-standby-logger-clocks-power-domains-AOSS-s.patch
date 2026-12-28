@@ -1,0 +1,417 @@
+From 48267aa90f538c0a0e64731e93c4bbf1a853c778 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 17:20:48 +0530
+Subject: [PATCH 13/21] 1.0.0.111: standby logger (clocks, power domains, AOSS
+ sleep counters) to C:\Windows\pipa-standby.log
+
+---
+ build.sh               |   2 +-
+ kmd/src/disp.c         |   3 +
+ kmd/src/pipa_standby.c | 343 +++++++++++++++++++++++++++++++++++++++++
+ kmd/src/pipa_standby.h |   3 +
+ 4 files changed, 350 insertions(+), 1 deletion(-)
+ create mode 100644 kmd/src/pipa_standby.c
+ create mode 100644 kmd/src/pipa_standby.h
+
+diff --git a/build.sh b/build.sh
+index 4842f85..cb4bf95 100755
+--- a/build.sh
++++ b/build.sh
+@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
+ W=/home/claude/wdk; mkdir -p out
+ F="--target=aarch64-pc-windows-msvc /nologo /c /kernel /O2 /GS- /Gy /W2 -Wno-microsoft-anon-tag -Wno-pragma-pack -Wno-ignored-pragma-intrinsic -Wno-unknown-pragmas -Wno-nonportable-include-path -Wno-ignored-attributes -Wno-unused-function -fms-compatibility-version=19.40 /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE /DWINNT=1 /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /DNTDDI_VERSION=0x0A000010 /DPOOL_ZERO_DOWN_LEVEL_SUPPORT=1 /D_USE_DECLSPECS_FOR_SAL=0 -D__ptr32= -D__ptr64= /Ikmd /Ikmd/src /imsvc $W/inc/km /imsvc $W/inc/km/crt /imsvc $W/inc/shared /imsvc $W/inc/wdkshared"
+ OBJS=""
+-for f in ddi hw disp disp_mpo dp eng msm a740_sched log; do
++for f in ddi hw disp disp_mpo dp eng msm a740_sched log pipa_standby; do
+   clang-cl-18 $F kmd/src/$f.c /Foout/$f.obj
+   OBJS="$OBJS out/$f.obj"
+ done
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index dc3b7bb..4630e24 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -15,6 +15,7 @@
+ #include "disp_cursor.h"
+ #include "disp_mpo.h"
+ #include "disp_ubwc.h"
++#include "pipa_standby.h"
+ 
+ #include "../mdp_scanout.h"
+ #define SHENG_FB_PA_DEFAULT   0x9C000000ULL
+@@ -4113,6 +4114,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
+ 
+     {
+         HANDLE th = NULL;
++        if (PIPA_PORT) PipaStandbyStart();
+         KeInitializeEvent(&g_BrightKick, SynchronizationEvent, FALSE);
+         KeInitializeEvent(&g_BrightStop, NotificationEvent, FALSE);
+         if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, DispBrightThread, NULL))) {
+@@ -4189,6 +4191,7 @@ VOID DispStop(VOID)
+     if (!g_DispStarted) {
+         return;
+     }
++    if (PIPA_PORT) PipaStandbyStop();
+     DispPipaScanout(TRUE);
+     if (g_DispPowerCbReg != NULL) {
+         (void)PoUnregisterPowerSettingCallback(g_DispPowerCbReg);
+diff --git a/kmd/src/pipa_standby.c b/kmd/src/pipa_standby.c
+new file mode 100644
+index 0000000..50875d5
+--- /dev/null
++++ b/kmd/src/pipa_standby.c
+@@ -0,0 +1,343 @@
++/* pipa: standby power log.  Every 30 s while the display is in low power, record which clock
++ * branches and power domains (GDSC) are still on, plus the AOSS chip sleep counters, to
++ * C:\Windows\pipa-standby.log.  Read-only on hardware.  Register offsets as in Linux
++ * gcc-sm8250.c / dispcc-sm8250.c. */
++#include <ntddk.h>
++#include <ntstrsafe.h>
++#include "pipa_standby.h"
++
++extern BOOLEAN DispIsLowPower(VOID);
++
++typedef struct { ULONG off; PCSTR name; } PIPA_CLK;
++
++static const PIPA_CLK g_GccClks[] = {
++    { 0x9000cu, "aggre_noc_pcie_tbu" },
++    { 0x750ccu, "aggre_ufs_card_axi" },
++    { 0x770ccu, "aggre_ufs_phy_axi" },
++    { 0x0f080u, "aggre_usb3_prim_axi" },
++    { 0x10080u, "aggre_usb3_sec_axi" },
++    { 0x38004u, "boot_rom_ahb" },
++    { 0x0b02cu, "camera_hf_axi" },
++    { 0x0b030u, "camera_sf_axi" },
++    { 0x0b040u, "camera_xo" },
++    { 0x0f07cu, "cfg_noc_usb3_prim_axi" },
++    { 0x1007cu, "cfg_noc_usb3_sec_axi" },
++    { 0x48000u, "cpuss_ahb" },
++    { 0x48004u, "cpuss_rbcpr" },
++    { 0x71154u, "ddrss_gpu_axi" },
++    { 0x8d058u, "ddrss_pcie_sf_tbu" },
++    { 0x0b034u, "disp_hf_axi" },
++    { 0x0b038u, "disp_sf_axi" },
++    { 0x0b044u, "disp_xo" },
++    { 0x64000u, "gp1" },
++    { 0x65000u, "gp2" },
++    { 0x66000u, "gp3" },
++    { 0x8c014u, "gpu_iref_en" },
++    { 0x7100cu, "gpu_memnoc_gfx" },
++    { 0x71018u, "gpu_snoc_dvm_gfx" },
++    { 0x4d008u, "npu_axi" },
++    { 0x73008u, "npu_bwmon_axi" },
++    { 0x73004u, "npu_bwmon_cfg_ahb" },
++    { 0x4d004u, "npu_cfg_ahb" },
++    { 0x4d00cu, "npu_dma" },
++    { 0x6f02cu, "pcie0_phy_refgen" },
++    { 0x6f030u, "pcie1_phy_refgen" },
++    { 0x6f034u, "pcie2_phy_refgen" },
++    { 0x6b028u, "pcie_0_aux" },
++    { 0x6b024u, "pcie_0_cfg_ahb" },
++    { 0x6b01cu, "pcie_0_mstr_axi" },
++    { 0x6b02cu, "pcie_0_pipe" },
++    { 0x6b014u, "pcie_0_slv_axi" },
++    { 0x6b010u, "pcie_0_slv_q2a_axi" },
++    { 0x8d028u, "pcie_1_aux" },
++    { 0x8d024u, "pcie_1_cfg_ahb" },
++    { 0x8d01cu, "pcie_1_mstr_axi" },
++    { 0x8d02cu, "pcie_1_pipe" },
++    { 0x8d014u, "pcie_1_slv_axi" },
++    { 0x8d010u, "pcie_1_slv_q2a_axi" },
++    { 0x06028u, "pcie_2_aux" },
++    { 0x06024u, "pcie_2_cfg_ahb" },
++    { 0x0601cu, "pcie_2_mstr_axi" },
++    { 0x0602cu, "pcie_2_pipe" },
++    { 0x06014u, "pcie_2_slv_axi" },
++    { 0x06010u, "pcie_2_slv_q2a_axi" },
++    { 0x8c00cu, "pcie_mdmref_en" },
++    { 0x6f004u, "pcie_phy_aux" },
++    { 0x8c004u, "pcie_wifiref_en" },
++    { 0x8c008u, "pcie_wigigref_en" },
++    { 0x3300cu, "pdm2" },
++    { 0x33004u, "pdm_ahb" },
++    { 0x33008u, "pdm_xo4" },
++    { 0x34004u, "prng_ahb" },
++    { 0x0b018u, "qmip_camera_nrt_ahb" },
++    { 0x0b01cu, "qmip_camera_rt_ahb" },
++    { 0x0b020u, "qmip_disp_ahb" },
++    { 0x0b010u, "qmip_video_cvp_ahb" },
++    { 0x0b014u, "qmip_video_vcodec_ahb" },
++    { 0x23008u, "qupv3_wrap0_core_2x" },
++    { 0x23000u, "qupv3_wrap0_core" },
++    { 0x1700cu, "qupv3_wrap0_s0" },
++    { 0x1713cu, "qupv3_wrap0_s1" },
++    { 0x1726cu, "qupv3_wrap0_s2" },
++    { 0x1739cu, "qupv3_wrap0_s3" },
++    { 0x174ccu, "qupv3_wrap0_s4" },
++    { 0x175fcu, "qupv3_wrap0_s5" },
++    { 0x1772cu, "qupv3_wrap0_s6" },
++    { 0x1785cu, "qupv3_wrap0_s7" },
++    { 0x23140u, "qupv3_wrap1_core_2x" },
++    { 0x23138u, "qupv3_wrap1_core" },
++    { 0x1800cu, "qupv3_wrap1_s0" },
++    { 0x1813cu, "qupv3_wrap1_s1" },
++    { 0x1826cu, "qupv3_wrap1_s2" },
++    { 0x1839cu, "qupv3_wrap1_s3" },
++    { 0x184ccu, "qupv3_wrap1_s4" },
++    { 0x185fcu, "qupv3_wrap1_s5" },
++    { 0x23278u, "qupv3_wrap2_core_2x" },
++    { 0x23270u, "qupv3_wrap2_core" },
++    { 0x1e00cu, "qupv3_wrap2_s0" },
++    { 0x1e13cu, "qupv3_wrap2_s1" },
++    { 0x1e26cu, "qupv3_wrap2_s2" },
++    { 0x1e39cu, "qupv3_wrap2_s3" },
++    { 0x1e4ccu, "qupv3_wrap2_s4" },
++    { 0x1e5fcu, "qupv3_wrap2_s5" },
++    { 0x17004u, "qupv3_wrap_0_m_ahb" },
++    { 0x17008u, "qupv3_wrap_0_s_ahb" },
++    { 0x18004u, "qupv3_wrap_1_m_ahb" },
++    { 0x18008u, "qupv3_wrap_1_s_ahb" },
++    { 0x1e004u, "qupv3_wrap_2_m_ahb" },
++    { 0x1e008u, "qupv3_wrap_2_s_ahb" },
++    { 0x14008u, "sdcc2_ahb" },
++    { 0x14004u, "sdcc2_apps" },
++    { 0x16008u, "sdcc4_ahb" },
++    { 0x16004u, "sdcc4_apps" },
++    { 0x36004u, "tsif_ahb" },
++    { 0x3600cu, "tsif_inactivity_timers" },
++    { 0x36008u, "tsif_ref" },
++    { 0x8c000u, "ufs_1xref_en" },
++    { 0x75018u, "ufs_card_ahb" },
++    { 0x75010u, "ufs_card_axi" },
++    { 0x75064u, "ufs_card_ice_core" },
++    { 0x7509cu, "ufs_card_phy_aux" },
++    { 0x75020u, "ufs_card_rx_symbol_0" },
++    { 0x750b8u, "ufs_card_rx_symbol_1" },
++    { 0x7501cu, "ufs_card_tx_symbol_0" },
++    { 0x7505cu, "ufs_card_unipro_core" },
++    { 0x77018u, "ufs_phy_ahb" },
++    { 0x77010u, "ufs_phy_axi" },
++    { 0x77064u, "ufs_phy_ice_core" },
++    { 0x7709cu, "ufs_phy_phy_aux" },
++    { 0x77020u, "ufs_phy_rx_symbol_0" },
++    { 0x770b8u, "ufs_phy_rx_symbol_1" },
++    { 0x7701cu, "ufs_phy_tx_symbol_0" },
++    { 0x7705cu, "ufs_phy_unipro_core" },
++    { 0x0f010u, "usb30_prim_master" },
++    { 0x0f01cu, "usb30_prim_mock_utmi" },
++    { 0x0f018u, "usb30_prim_sleep" },
++    { 0x10010u, "usb30_sec_master" },
++    { 0x1001cu, "usb30_sec_mock_utmi" },
++    { 0x10018u, "usb30_sec_sleep" },
++    { 0x0f054u, "usb3_prim_phy_aux" },
++    { 0x0f058u, "usb3_prim_phy_com_aux" },
++    { 0x0f05cu, "usb3_prim_phy_pipe" },
++    { 0x8c010u, "usb3_secref_en" },
++    { 0x10054u, "usb3_sec_phy_aux" },
++    { 0x10058u, "usb3_sec_phy_com_aux" },
++    { 0x1005cu, "usb3_sec_phy_pipe" },
++    { 0x0b024u, "video_axi0" },
++    { 0x0b028u, "video_axi1" },
++    { 0x0b03cu, "video_xo" },
++    { 0x6b004u, "pcie_0_gdsc" },
++    { 0x8d004u, "pcie_1_gdsc" },
++    { 0x06004u, "pcie_2_gdsc" },
++    { 0x75004u, "ufs_card_gdsc" },
++    { 0x77004u, "ufs_phy_gdsc" },
++    { 0x0f004u, "usb30_prim_gdsc" },
++    { 0x10004u, "usb30_sec_gdsc" },
++    { 0x7d050u, "hlos1_vote_mmnoc_mmu_tbu_hf0_gdsc" },
++    { 0x7d058u, "hlos1_vote_mmnoc_mmu_tbu_hf1_gdsc" },
++    { 0x7d054u, "hlos1_vote_mmnoc_mmu_tbu_sf0_gdsc" },
++    { 0x7d06cu, "hlos1_vote_mmnoc_mmu_tbu_sf1_gdsc" },
++};
++
++static const PIPA_CLK g_DispClks[] = {
++    { 0x02078u, "mdss_edp_aux" },
++    { 0x0207cu, "mdss_edp_gtc" },
++    { 0x02070u, "mdss_edp_link" },
++    { 0x02074u, "mdss_edp_link_intf" },
++    { 0x0206cu, "mdss_edp_pixel" },
++    { 0x02080u, "mdss_ahb" },
++    { 0x02028u, "mdss_byte0" },
++    { 0x0202cu, "mdss_byte0_intf" },
++    { 0x02030u, "mdss_byte1" },
++    { 0x02034u, "mdss_byte1_intf" },
++    { 0x02068u, "mdss_dp_aux1" },
++    { 0x02054u, "mdss_dp_aux" },
++    { 0x0205cu, "mdss_dp_link1" },
++    { 0x02060u, "mdss_dp_link1_intf" },
++    { 0x02040u, "mdss_dp_link" },
++    { 0x02044u, "mdss_dp_link_intf" },
++    { 0x02050u, "mdss_dp_pixel1" },
++    { 0x02058u, "mdss_dp_pixel2" },
++    { 0x0204cu, "mdss_dp_pixel" },
++    { 0x02038u, "mdss_esc0" },
++    { 0x0203cu, "mdss_esc1" },
++    { 0x0200cu, "mdss_mdp" },
++    { 0x0201cu, "mdss_mdp_lut" },
++    { 0x04004u, "mdss_non_gdsc_ahb" },
++    { 0x02004u, "mdss_pclk0" },
++    { 0x02008u, "mdss_pclk1" },
++    { 0x02014u, "mdss_rot" },
++    { 0x0400cu, "mdss_rscc_ahb" },
++    { 0x04008u, "mdss_rscc_vsync" },
++    { 0x02024u, "mdss_vsync" },
++    { 0x03000u, "mdss_gdsc" },
++};
++
++static KEVENT   g_SbStop;
++static PKTHREAD g_SbThread;
++static CHAR     g_SbText[8192];
++static ULONG    g_SbLen;
++
++static VOID SbAdd(PCSTR Fmt, ...)
++{
++    va_list ap;
++    size_t left = 0;
++    if (g_SbLen >= sizeof(g_SbText) - 1u) return;
++    va_start(ap, Fmt);
++    (void)RtlStringCbVPrintfExA(g_SbText + g_SbLen, sizeof(g_SbText) - g_SbLen, NULL, &left, 0, Fmt, ap);
++    va_end(ap);
++    g_SbLen = (ULONG)(sizeof(g_SbText) - left);
++}
++
++static VOID SbFlush(VOID)
++{
++    UNICODE_STRING name;
++    OBJECT_ATTRIBUTES oa;
++    IO_STATUS_BLOCK iosb;
++    HANDLE h = NULL;
++    FILE_STANDARD_INFORMATION si;
++
++    RtlInitUnicodeString(&name, L"\\??\\C:\\Windows\\pipa-standby.log");
++    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
++    if (NT_SUCCESS(ZwCreateFile(&h, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
++                                FILE_SHARE_READ, FILE_OPEN_IF,
++                                FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0))) {
++        /* stop growing at 4 MB */
++        if (NT_SUCCESS(ZwQueryInformationFile(h, &iosb, &si, sizeof(si), FileStandardInformation)) &&
++            si.EndOfFile.QuadPart < 4LL * 1024 * 1024) {
++            (void)ZwWriteFile(h, NULL, NULL, NULL, &iosb, g_SbText, g_SbLen, NULL, NULL);
++        }
++        ZwClose(h);
++    }
++    g_SbLen = 0u;
++}
++
++static VOID SbClocks(PCSTR Tag, volatile UCHAR *Va, const PIPA_CLK *T, ULONG N)
++{
++    ULONG i, on = 0u;
++    if (Va == NULL) return;
++    SbAdd("%s on:", Tag);
++    for (i = 0u; i < N; i++) {
++        ULONG v = READ_REGISTER_ULONG((volatile ULONG *)(Va + T[i].off));
++        /* GDSC: bit31 = powered.  Clock branch: bit31 = clock off. */
++        BOOLEAN isGdsc = strstr(T[i].name, "gdsc") != NULL;
++        if (isGdsc ? (v & 0x80000000u) != 0u : (v & 0x80000000u) == 0u) {
++            SbAdd(" %s", T[i].name);
++            on++;
++        }
++    }
++    SbAdd(" [%u]\r\n", on);
++}
++
++static volatile UCHAR *SbMap(ULONGLONG Pa, SIZE_T Sz)
++{
++    PHYSICAL_ADDRESS pa;
++    pa.QuadPart = (LONGLONG)Pa;
++    return (volatile UCHAR *)MmMapIoSpaceEx(pa, Sz, PAGE_READONLY | PAGE_NOCACHE);
++}
++
++static VOID SbSnapshot(PCSTR Why, volatile UCHAR *Gcc, volatile UCHAR *Disp, volatile UCHAR *Aoss,
++                       volatile UCHAR *Gpu)
++{
++    LARGE_INTEGER t, local;
++    TIME_FIELDS tf;
++    ULONG i;
++
++    KeQuerySystemTimePrecise(&t);
++    ExSystemTimeToLocalTime(&t, &local);
++    RtlTimeToTimeFields(&local, &tf);
++    SbAdd("== %02d-%02d %02d:%02d:%02d %s cnt=%I64u\r\n", tf.Month, tf.Day, tf.Hour, tf.Minute, tf.Second,
++          Why, (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart);
++    if (Aoss != NULL) {
++        for (i = 0u; i < 3u; i++) {
++            volatile ULONG *r = (volatile ULONG *)(Aoss + 0x48u + i * 32u);
++            ULONG type = READ_REGISTER_ULONG(&r[0]), count = READ_REGISTER_ULONG(&r[1]);
++            ULONGLONG acc = READ_REGISTER_ULONG(&r[6]) | ((ULONGLONG)READ_REGISTER_ULONG(&r[7]) << 32);
++            SbAdd("aoss %.4s count=%u acc=%I64u\r\n", (const char *)&type, count, acc);
++        }
++    }
++    SbClocks("gcc", Gcc, g_GccClks, RTL_NUMBER_OF(g_GccClks));
++    /* other blocks only if their config bus clock is on (GCC_GPU_CFG_AHB, GCC_DISP_AHB) */
++    if (Gcc != NULL && (READ_REGISTER_ULONG((volatile ULONG *)(Gcc + 0x0b00cu)) & 0x80000000u) == 0u)
++        SbClocks("disp", Disp, g_DispClks, RTL_NUMBER_OF(g_DispClks));
++    else
++        SbAdd("disp: bus clock off\r\n");
++    if (Gpu != NULL && (READ_REGISTER_ULONG((volatile ULONG *)(Gcc + 0x71004u)) & 0x80000000u) == 0u)
++        SbAdd("gpu cx_gdsc=%08x gx_gdsc=%08x\r\n", READ_REGISTER_ULONG((volatile ULONG *)(Gpu + 0x106cu)),
++              READ_REGISTER_ULONG((volatile ULONG *)(Gpu + 0x100cu)));
++    else
++        SbAdd("gpu: bus clock off\r\n");
++    SbFlush();
++}
++
++static VOID SbThreadProc(PVOID Context)
++{
++    LARGE_INTEGER wait;
++    volatile UCHAR *gcc, *disp, *aoss, *gpu;
++    BOOLEAN wasLow = FALSE;
++    ULONG ticks = 0u;
++    UNREFERENCED_PARAMETER(Context);
++
++    gcc  = SbMap(0x00100000ULL, 0x1F0000u);
++    disp = SbMap(0x0AF00000ULL, 0x10000u);
++    aoss = SbMap(0x0C3F0000ULL, 0x400u);
++    gpu  = SbMap(0x03D90000ULL, 0x2000u);
++    wait.QuadPart = -30LL * 10000000LL;
++    while (gcc != NULL && KeWaitForSingleObject(&g_SbStop, Executive, KernelMode, FALSE, &wait) == STATUS_TIMEOUT) {
++        BOOLEAN low = DispIsLowPower();
++        ticks++;
++        if (low) SbSnapshot("standby", gcc, disp, aoss, gpu);
++        else if (wasLow) SbSnapshot("after-wake", gcc, disp, aoss, gpu);
++        else if (ticks == 4u) SbSnapshot("awake", gcc, disp, aoss, gpu);
++        wasLow = low;
++    }
++    if (gcc != NULL) MmUnmapIoSpace((PVOID)gcc, 0x1F0000u);
++    if (disp != NULL) MmUnmapIoSpace((PVOID)disp, 0x10000u);
++    if (aoss != NULL) MmUnmapIoSpace((PVOID)aoss, 0x400u);
++    if (gpu != NULL) MmUnmapIoSpace((PVOID)gpu, 0x2000u);
++    PsTerminateSystemThread(STATUS_SUCCESS);
++}
++
++VOID PipaStandbyStart(VOID)
++{
++    HANDLE th = NULL;
++    if (g_SbThread != NULL) return;
++    KeInitializeEvent(&g_SbStop, NotificationEvent, FALSE);
++    if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, SbThreadProc, NULL))) {
++        if (!NT_SUCCESS(ObReferenceObjectByHandle(th, SYNCHRONIZE, *PsThreadType, KernelMode,
++                                                  (PVOID *)&g_SbThread, NULL))) {
++            g_SbThread = NULL;
++            KeSetEvent(&g_SbStop, IO_NO_INCREMENT, FALSE);
++        }
++        ZwClose(th);
++    }
++}
++
++VOID PipaStandbyStop(VOID)
++{
++    if (g_SbThread == NULL) return;
++    KeSetEvent(&g_SbStop, IO_NO_INCREMENT, FALSE);
++    KeWaitForSingleObject(g_SbThread, Executive, KernelMode, FALSE, NULL);
++    ObDereferenceObject(g_SbThread);
++    g_SbThread = NULL;
++}
+diff --git a/kmd/src/pipa_standby.h b/kmd/src/pipa_standby.h
+new file mode 100644
+index 0000000..e52c502
+--- /dev/null
++++ b/kmd/src/pipa_standby.h
+@@ -0,0 +1,3 @@
++#pragma once
++VOID PipaStandbyStart(VOID);
++VOID PipaStandbyStop(VOID);
+-- 
+2.43.0
+

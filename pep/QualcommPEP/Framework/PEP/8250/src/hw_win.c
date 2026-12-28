@@ -1055,6 +1055,93 @@ static int sleep_quiescent(void* context)
     return instance && instance->io.owners == context && hw_backend_win_idle_quiescent();
 }
 
+/* pipa trial: show what the firmware left in the RSC sleep and wake banks. */
+VOID hw_backend_win_sleep_dump(VOID)
+{
+    win_backend_instance_t* instance = g_win_backend;
+    owners_t* owner = instance ? instance->io.owners : NULL;
+    if (!owner)
+        return;
+    for (uint32_t i = 0u; i < (uint32_t)owner->sleep.layout.sleep_count +
+                                  owner->sleep.layout.wake_count; ++i) {
+        const rpmh_sleep_bank_t* bank = &owner->sleep.baseline[i];
+        (VOID) DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                          "qcpep-lpi: bank %u %s ctl=%08x en=%04x wait=%04x\n", i,
+                          i < owner->sleep.layout.sleep_count ? "sleep" : "wake", bank->control,
+                          bank->enable, bank->wait);
+        for (uint32_t j = 0u; j < owner->sleep.layout.commands; ++j)
+            if (bank->enable & (1u << j))
+                (VOID) DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                                  "qcpep-lpi:   cmd %u addr=%08x data=%08x\n", j,
+                                  bank->commands[j].address, bank->commands[j].data);
+    }
+}
+
+/* pipa report: who holds the rails, power domains and clocks. Reads software bookkeeping only (no register,
+ * no vote, no lock: the owner lives as long as the driver, a torn line is harmless). PASSIVE_LEVEL. */
+VOID hw_backend_win_holders_dump(VOID)
+{
+    win_backend_instance_t* instance = g_win_backend;
+    owners_t* o = instance ? instance->io.owners : NULL;
+    if (!o || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+#define HOLD_PRINT(...) (VOID) DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, __VA_ARGS__)
+    for (ULONG i = 0u; i < ARC_RAIL_MAX; ++i) {
+        const arc_rail_t* r = &o->arc_rails[i];
+        if (!r->bound)
+            continue;
+        HOLD_PRINT("qcpep-hold: rail %.8s floor=%u published=%u quarantined=%u levels=%u:"
+                   " %u %u %u %u %u %u %u %u %u %u %u %u\n", r->name, r->boot_floor,
+                   r->floor_published, r->quarantined, r->level_cnt, r->levels[0], r->levels[1],
+                   r->levels[2], r->levels[3], r->levels[4], r->levels[5], r->levels[6], r->levels[7],
+                   r->levels[8], r->levels[9], r->levels[10], r->levels[11]);
+        for (ULONG j = 0u; j < ARC_CLIENTS; ++j)
+            if (r->clients[j].used)
+                HOLD_PRINT("qcpep-hold:   %.8s index=%u by %.100s\n", r->name, r->clients[j].corner,
+                           r->clients[j].identity);
+    }
+    {
+        const fs_votes_t* domains[] = {&o->ufs_domain_votes, &o->display_domain_votes,
+                                       &o->pcie_domains[0].votes, &o->pcie_domains[1].votes};
+        for (ULONG i = 0u; i < RTL_NUMBER_OF(domains); ++i) {
+            const fs_votes_t* v = domains[i];
+            if (!v->bound || !v->driver)
+                continue;
+            HOLD_PRINT("qcpep-hold: domain %u base=%u/%u quarantined=%u\n", i, v->baseline[0],
+                       v->baseline[1], v->quarantined);
+            for (ULONG j = 0u; j < FS_VOTE_CLIENTS; ++j)
+                if (v->clients[j].used)
+                    HOLD_PRINT("qcpep-hold:   domain %u action=%u by %.100s\n", i,
+                               v->clients[j].action, v->clients[j].path);
+        }
+    }
+    for (ULONG i = 0u; i < CLOCK_CLIENT_MAX; ++i) {
+        const clock_client_t* c = &o->clock_clients[i];
+        if (c->in_use && c->clock_idx < gcc_clock_cnt)
+            HOLD_PRINT("qcpep-hold: clock %.48s enable=%u hz=%u by %.100s\n",
+                       gcc_clocks[c->clock_idx].name, c->enable, c->hz, c->path);
+    }
+    for (ULONG i = 0u; i < o->sleep.resource_count && i < RPMH_SLEEP_RESOURCES; ++i)
+        HOLD_PRINT("qcpep-hold: vote addr=%05x active=%08x bcm=%u explicit=%u sleep=%08x\n",
+                   o->sleep.resources[i].address, o->sleep.resources[i].active,
+                   o->sleep.resources[i].bcm, o->sleep.resources[i].explicit_sleep,
+                   o->sleep.resources[i].sleep);
+    HOLD_PRINT("qcpep-hold: sleep entries=%u returns=%u failures=%u last=%u writes=%u faulted=%u\n",
+               o->sleep.entries, o->sleep.returns, o->sleep.failures, (ULONG)o->sleep.last_result,
+               o->sleep.writes, o->sleep.faulted);
+#undef HOLD_PRINT
+}
+
+/* Next wake time for the PDC, as Linux rpmh_rsc_write_next_wakeup(): DATA_LO, then DATA_HI with
+ * bit 31 = valid, at +0x40 / +0x38 of the APSS RSC DRV2 page. */
+BOOLEAN hw_backend_win_sleep_timer(ULONGLONG wake)
+{
+    win_backend_instance_t* instance = g_win_backend;
+    owners_t* owner = instance ? instance->io.owners : NULL;
+    return lpi_io_exclusive() && owner && rpmh_write(owner, 0x40u, (uint32_t)wake) &&
+           rpmh_write(owner, 0x38u, (uint32_t)(wake >> 32) | 0x80000000u);
+}
+
 BOOLEAN hw_backend_win_sleep_enter(VOID)
 {
     win_backend_instance_t* instance = g_win_backend;
@@ -6715,4 +6802,50 @@ NTSTATUS hw_backend_win_try_publish(_In_ WDFDEVICE dev)
     status = hw_backend_win_try_publish_locked(dev);
     lpi_mutex_release(&g_win_lifecycle_lock);
     return status;
+}
+
+NTSTATUS hw_backend_win_pipa_rail_vote(_In_z_ const char* ppp_name, _In_ ULONG enable,
+                                       _In_ ULONG microvolts, _In_ ULONG mode,
+                                       _Out_opt_ ULONGLONG* effective)
+{
+    win_backend_instance_t* instance;
+    uint32_t fields[5];
+    uint64_t eff = 0;
+    int ok;
+
+    if (effective)
+        *effective = 0;
+    if (!ppp_name || !ppp_name[0] || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+
+    if (strcmp(ppp_name, "PPP_RESOURCE_ID_LDO1_C") != 0 &&
+        strcmp(ppp_name, "PPP_RESOURCE_ID_LDO2_C") != 0 &&
+        strcmp(ppp_name, "PPP_RESOURCE_ID_LDO3_C") != 0 &&
+        strcmp(ppp_name, "PPP_RESOURCE_ID_LDO5_A") != 0 &&
+        strcmp(ppp_name, "PPP_RESOURCE_ID_LDO9_A") != 0)
+        return STATUS_ACCESS_DENIED;
+
+    lpi_mutex_acquire(&g_win_lifecycle_lock);
+    instance = g_win_backend;
+    if (!instance) {
+        lpi_mutex_release(&g_win_lifecycle_lock);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    if (enable) {
+        fields[0] = 1u; /* RAIL_TYPE_LDO */
+        fields[1] = microvolts;
+        fields[2] = 1u;
+        fields[3] = mode;
+        fields[4] = 0u;
+        ok = win_io_rail_vote(&instance->io, "\\_SB.PIPACAM", ppp_name, fields);
+    } else {
+        ok = win_io_rail_withdraw(&instance->io, "\\_SB.PIPACAM", ppp_name);
+    }
+
+    if (ok && effective && win_io_rail_readback(&instance->io, ppp_name, &eff))
+        *effective = eff;
+
+    lpi_mutex_release(&g_win_lifecycle_lock);
+    return ok ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }

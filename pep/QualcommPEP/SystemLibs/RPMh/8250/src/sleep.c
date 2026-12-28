@@ -3,6 +3,92 @@
 
 #define SLEEP_BCM_COMMIT (1u << 30)
 
+/* pipa trial 4: ask for no bandwidth at all while asleep; the wake banks restore the active votes. */
+volatile long pipa_sleep_drop_bcm;
+
+/* pipa: extra sleep votes chosen at run time, for resources Windows never votes for (left over from UEFI).
+ * {address, value asleep, value awake}. Sent in this order going down, in reverse coming back. */
+volatile uint32_t pipa_sleep_extra[6][3];
+volatile uint32_t pipa_sleep_extra_count;
+volatile uint32_t pipa_sleep_extra_rev;
+static uint32_t sleep_extra_staged;
+
+/* pipa: what the RSC looked like when the first check after a wake-up failed.
+ * [0] captures, [1] most retries needed, [2] wake-ups that needed a retry, [3] config, [4] IRQ status,
+ * [5] IRQ enable, [6] quiescent, [7] authorized, [8..31] status/control/enable of TCS 0-7,
+ * [32] first changed register + 1, [33] expected, [34] found, [35] bank << 8 | command,
+ * [36] wake-ups after a real power-down, [37] completion bits seen then */
+volatile uint32_t pipa_sleep_diag[38];
+
+/* The RSC hardware on this chip owns TCS 2-4 for sleep and 5-7 for wake (stock DTB tcs-config:
+ * active 2, sleep 3, wake 3), but this driver also uses TCS 2 for active requests, with its
+ * completion interrupt enabled. A real power-down runs TCS 2-7 and leaves completion bits behind. */
+#define SLEEP_HW_TCS 0xFCu
+
+/* TCS 2 must be empty on the way down, or its last active request would be sent again. */
+static int hw_tcs_prepare(rpmh_sleep_t* owner)
+{
+    uint32_t shared = owner->layout.active_mask & SLEEP_HW_TCS;
+    uint32_t value;
+    for (uint32_t slot = 0u; slot < owner->layout.total_tcs; ++slot) {
+        if (!(shared & (1u << slot)))
+            continue;
+        if (!owner->io.read(owner->io.ctx, TCS_ENABLE(slot), &value))
+            return 0;
+        if (!value)
+            continue;
+        if (!owner->io.write(owner->io.ctx, TCS_WAIT(slot), 0u) ||
+            !owner->io.write(owner->io.ctx, TCS_ENABLE(slot), 0u) ||
+            !owner->io.read(owner->io.ctx, TCS_ENABLE(slot), &value) || value)
+            return 0;
+        owner->io.barrier(owner->io.ctx);
+    }
+    return 1;
+}
+
+/* The completion of TCS 2 also raised the RSC interrupt (GIC 37) and so ended nearly every deep sleep
+ * after 1-2 ms. Mute it while asleep; no request of ours can be running then. */
+static uint32_t hw_tcs_irq_saved;
+
+static int hw_tcs_mute(rpmh_sleep_t* owner)
+{
+    uint32_t value;
+    if (!owner->io.read(owner->io.ctx, TCS_IRQ_ENABLE, &value) || value == UINT32_MAX)
+        return 0;
+    hw_tcs_irq_saved = value & SLEEP_HW_TCS;
+    if (hw_tcs_irq_saved && !owner->io.write(owner->io.ctx, TCS_IRQ_ENABLE, value & ~SLEEP_HW_TCS))
+        return 0;
+    owner->io.barrier(owner->io.ctx);
+    return 1;
+}
+
+static void hw_tcs_unmute(rpmh_sleep_t* owner)
+{
+    uint32_t value;
+    if (!hw_tcs_irq_saved)
+        return;
+    (void)owner->io.write(owner->io.ctx, TCS_IRQ_CLEAR, hw_tcs_irq_saved);
+    owner->io.barrier(owner->io.ctx);
+    if (owner->io.read(owner->io.ctx, TCS_IRQ_ENABLE, &value) && value != UINT32_MAX)
+        (void)owner->io.write(owner->io.ctx, TCS_IRQ_ENABLE, value | hw_tcs_irq_saved);
+    owner->io.barrier(owner->io.ctx);
+    hw_tcs_irq_saved = 0u;
+}
+
+/* Entry required every active slot to be free and no completion pending, and no request can start
+ * while frozen, so completion bits of TCS 2-7 now can only come from the hardware's own run. */
+static void hw_tcs_acknowledge(rpmh_sleep_t* owner)
+{
+    uint32_t value;
+    if (!owner->io.read(owner->io.ctx, TCS_IRQ_STATUS, &value) || !value || (value & ~SLEEP_HW_TCS))
+        return;
+    ++pipa_sleep_diag[36];
+    pipa_sleep_diag[37] |= value;
+    if (owner->io.write(owner->io.ctx, TCS_IRQ_CLEAR, value))
+        owner->io.barrier(owner->io.ctx);
+}
+#define SLEEP_EXIT_TRIES 400u
+
 static int result(rpmh_sleep_t* owner, rpmh_sleep_result_t value)
 {
     if (owner) {
@@ -312,6 +398,8 @@ static rpmh_sleep_result_t build(rpmh_sleep_t* owner)
         uint32_t sleep = resource->explicit_sleep ? resource->sleep : resource->active;
         uint32_t compare_mask = resource->bcm ? ~SLEEP_BCM_COMMIT : UINT32_MAX;
         int in_sleep, in_wake;
+        if (pipa_sleep_drop_bcm && resource->bcm)
+            sleep = 0u;
         if (!replace(owner, 0u, owner->layout.sleep_count, resource, sleep, &in_sleep) ||
             !replace(owner, owner->layout.sleep_count, owner->layout.wake_count, resource,
                      resource->active, &in_wake))
@@ -322,6 +410,26 @@ static rpmh_sleep_result_t build(rpmh_sleep_t* owner)
             (!in_wake && !append(owner, owner->layout.sleep_count, owner->layout.wake_count,
                                  resource, resource->active, 1)))
             return RPMH_SLEEP_CAPACITY;
+    }
+    {
+        uint32_t count = pipa_sleep_extra_count;
+        rpmh_sleep_resource_t extra;
+        if (count > 6u)
+            count = 0u;
+        memset(&extra, 0, sizeof(extra));
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (find_resource(owner, pipa_sleep_extra[i][0]))
+                return RPMH_SLEEP_CONFLICT; /* the driver votes for it itself */
+            extra.address = pipa_sleep_extra[i][0];
+            if (!append(owner, 0u, owner->layout.sleep_count, &extra, pipa_sleep_extra[i][1], 0))
+                return RPMH_SLEEP_CAPACITY;
+        }
+        for (uint32_t i = count; i-- > 0u;) {
+            extra.address = pipa_sleep_extra[i][0];
+            if (!append(owner, owner->layout.sleep_count, owner->layout.wake_count, &extra,
+                        pipa_sleep_extra[i][2], 1))
+                return RPMH_SLEEP_CAPACITY;
+        }
     }
     return RPMH_SLEEP_OK;
 }
@@ -391,26 +499,97 @@ int rpmh_sleep_enter(rpmh_sleep_t* owner)
         return result(owner, RPMH_SLEEP_BUSY);
     if (!verify(owner, owner->current, 0))
         return result(owner, RPMH_SLEEP_CONFLICT);
-    if (owner->revision != owner->staged_revision) {
+    if (!hw_tcs_prepare(owner))
+        return result(owner, RPMH_SLEEP_IO);
+    if (owner->revision != owner->staged_revision || sleep_extra_staged != pipa_sleep_extra_rev) {
+        uint32_t extra_rev = pipa_sleep_extra_rev;
         built = build(owner);
         if (built != RPMH_SLEEP_OK)
             return result(owner, built);
         if (!program(owner, owner->next))
             return result(owner, RPMH_SLEEP_IO);
         owner->staged_revision = owner->revision;
+        sleep_extra_staged = extra_rev;
+    }
+    if (!hw_tcs_mute(owner)) {
+        hw_tcs_unmute(owner);
+        return result(owner, RPMH_SLEEP_IO);
     }
     owner->frozen = 1u;
     ++owner->entries;
     return result(owner, RPMH_SLEEP_OK);
 }
 
+static uint32_t diag_read(rpmh_sleep_t* owner, uint32_t offset)
+{
+    uint32_t value = 0u;
+    return owner->io.read(owner->io.ctx, offset, &value) ? value : 0xDEADDEADu;
+}
+
+static int diag_check(rpmh_sleep_t* owner, uint32_t offset, uint32_t expected, uint32_t where)
+{
+    uint32_t value = diag_read(owner, offset);
+    if (value == expected)
+        return 0;
+    pipa_sleep_diag[32] = offset + 1u;
+    pipa_sleep_diag[33] = expected;
+    pipa_sleep_diag[34] = value;
+    pipa_sleep_diag[35] = where;
+    return 1;
+}
+
+static void diag_capture(rpmh_sleep_t* owner)
+{
+    if (pipa_sleep_diag[0]++)
+        return;
+    pipa_sleep_diag[3] = diag_read(owner, RSC_PARENTCHILD_CONFIG_OFFSET);
+    pipa_sleep_diag[4] = diag_read(owner, TCS_IRQ_STATUS);
+    pipa_sleep_diag[5] = diag_read(owner, TCS_IRQ_ENABLE);
+    for (uint32_t i = 0u; i < 8u && i < owner->layout.total_tcs; ++i) {
+        pipa_sleep_diag[8u + i * 3u] = diag_read(owner, TCS_STATUS(i));
+        pipa_sleep_diag[9u + i * 3u] = diag_read(owner, TCS_CONTROL(i));
+        pipa_sleep_diag[10u + i * 3u] = diag_read(owner, TCS_ENABLE(i));
+    }
+    pipa_sleep_diag[6] = owner->io.quiescent(owner->io.ctx) ? 1u : 0u;
+    pipa_sleep_diag[7] = authorized(owner) ? 1u : 0u;
+    for (uint32_t i = 0u; i < bank_count(owner); ++i) {
+        const rpmh_sleep_bank_t* bank = &owner->current[i];
+        uint32_t slot = bank_slot(owner, i);
+        if (diag_check(owner, TCS_CONTROL(slot), bank->control, slot << 8) ||
+            diag_check(owner, TCS_ENABLE(slot), bank->enable, slot << 8) ||
+            diag_check(owner, TCS_WAIT(slot), bank->wait, slot << 8))
+            return;
+        for (uint32_t j = 0u; j < owner->layout.commands; ++j)
+            if (((bank->enable | owner->touched[i]) & (1u << j)) &&
+                (diag_check(owner, TCS_CMD_MSGID(slot, j), bank->commands[j].message, slot << 8 | j) ||
+                 diag_check(owner, TCS_CMD_ADDR(slot, j), bank->commands[j].address, slot << 8 | j) ||
+                 diag_check(owner, TCS_CMD_DATA(slot, j), bank->commands[j].data, slot << 8 | j)))
+                return;
+    }
+}
+
 int rpmh_sleep_exit(rpmh_sleep_t* owner)
 {
+    uint32_t tries = 0u;
     if (!owner || !owner->frozen)
         return result(owner, RPMH_SLEEP_OWNER);
-    if (!idle(owner) || !verify(owner, owner->current, 0)) {
-        owner->faulted = 1u;
-        return result(owner, RPMH_SLEEP_FAULT);
+    hw_tcs_unmute(owner);
+    hw_tcs_acknowledge(owner);
+    /* After a real power-down the wake bank may still be running: give it a moment. */
+    while (!idle(owner) || !verify(owner, owner->current, 0)) {
+        if (!tries)
+            diag_capture(owner);
+        hw_tcs_acknowledge(owner);
+        if (++tries >= SLEEP_EXIT_TRIES) {
+            pipa_sleep_diag[1] = tries;
+            owner->faulted = 1u;
+            return result(owner, RPMH_SLEEP_FAULT);
+        }
+    }
+    if (tries) {
+        ++pipa_sleep_diag[2];
+        if (tries > pipa_sleep_diag[1])
+            pipa_sleep_diag[1] = tries;
     }
     /* An OS completion ends the entry attempt; it does not prove DRIPS residency. */
     owner->frozen = 0u;
