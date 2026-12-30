@@ -1,0 +1,201 @@
+From 033792c2889117d0c3a8a01b0cca3305a58267be Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 17:19:21 +0530
+Subject: [PATCH 23/25] 1.0.0.121: direct scanout on pipa (VIG0+VIG1 flip,
+ waits for the latch), Parameters\DirectScan, default off
+
+---
+ kmd/src/disp.c | 121 +++++++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 113 insertions(+), 8 deletions(-)
+
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index 34f160a..02b9141 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -195,7 +195,15 @@ static volatile LONG            g_MdssIsrCount = 0;
+ #define SM8250_VIG0_SRC0_ADDR_OFF  0x5014u
+ #define SM8250_VIG0_YSTRIDE0_OFF   0x5024u
+ #define SM8250_VIG0_UNPACK_OFF     0x5034u
+-#define SM8250_CTL_FLUSH_VIG0      0x00000001u
++/* pipa: the panel is driven as two halves. VIG0 (x 0) and VIG1 (x 900) read the same buffer through CTL_0. */
++#define SM8250_VIG1_DELTA          0x2000u
++#define SM8250_VIG0_CUR_ADDR_OFF   0x50A4u      /* address the pipe is really scanning now */
++#define SM8250_CTL_FLUSH_VIG0      (PIPA_PORT ? 0x00000003u : 0x00000001u)
++#define SM8250_PIPES               (PIPA_PORT ? 2u : 1u)
++static BOOLEAN DispPipaDirectAllowed(VOID);
++static BOOLEAN DispPipaDirectLatched(ULONG Pa);
++static VOID    DispPipaKeepPicture(VOID);
++static ULONG   DispPipaParameter(PCWSTR Name, ULONG Default);
+ 
+ static volatile UCHAR          *g_Sm8250MdssVa = NULL;
+ static BOOLEAN                  g_Sm8250ZeroCopyReady = FALSE;
+@@ -1600,6 +1608,12 @@ static VOID DispFlipToCpuStageLocked(ULONG StageIova, ULONG Pitch, ULONG *OutFra
+     if (OutFlush) *OutFlush = flushBefore;
+ }
+ 
++static VOID DispSm8250PipeW(ULONG Off, ULONG Val)
++{
++    ULONG i;
++    for (i = 0u; i < SM8250_PIPES; i++) MmioW32(g_Sm8250MdssVa, Off + i * SM8250_VIG1_DELTA, Val);
++}
++
+ static VOID DispSm8250WaitFlushPassive(VOID)
+ {
+     if (g_Sm8250MdssVa == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+@@ -1622,12 +1636,13 @@ static VOID DispSm8250RevertToSplash(BOOLEAN WaitLatch)
+     }
+     ULONG fbPa = (ULONG)g_PostInfo.PhysicAddress.QuadPart;
+     ULONG fbPitch = g_PostInfo.Pitch;
++    if (PIPA_PORT && WaitLatch) DispPipaKeepPicture();   /* the framebuffer still holds an old picture */
+     if (g_Sm8250CurUnpack != g_Sm8250OrigUnpack) {
+-        MmioW32(g_Sm8250MdssVa, SM8250_VIG0_UNPACK_OFF, g_Sm8250OrigUnpack);
++        DispSm8250PipeW(SM8250_VIG0_UNPACK_OFF, g_Sm8250OrigUnpack);
+         g_Sm8250CurUnpack = g_Sm8250OrigUnpack;
+     }
+-    MmioW32(g_Sm8250MdssVa, SM8250_VIG0_SRC0_ADDR_OFF, fbPa);
+-    MmioW32(g_Sm8250MdssVa, SM8250_VIG0_YSTRIDE0_OFF, fbPitch);
++    DispSm8250PipeW(SM8250_VIG0_SRC0_ADDR_OFF, fbPa);
++    DispSm8250PipeW(SM8250_VIG0_YSTRIDE0_OFF, fbPitch);
+     KeMemoryBarrier();
+     MmioW32(g_Sm8250MdssVa, SM8250_CTL0_FLUSH_OFF, SM8250_CTL_FLUSH_VIG0);
+     g_Sm8250LastPa = 0ULL;
+@@ -3802,7 +3817,12 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
+             ULONG vig0Addr = MmioR32(g_Sm8250MdssVa, SM8250_VIG0_SRC0_ADDR_OFF);
+             ULONG vig0Unpack = MmioR32(g_Sm8250MdssVa, SM8250_VIG0_UNPACK_OFF);
+             ULONG fbPa = (ULONG)g_PostInfo.PhysicAddress.QuadPart;
+-            if (!PIPA_PORT && hwVer == 0x60000000u && vig0Addr == fbPa) {   /* pipa: VIG0+VIG1, not yet handled */
++            if (hwVer == 0x60000000u && vig0Addr == fbPa &&
++                (!PIPA_PORT ||
++                 (MmioR32(g_Sm8250MdssVa, SM8250_VIG0_SRC0_ADDR_OFF + SM8250_VIG1_DELTA) == fbPa &&
++                  MmioR32(g_Sm8250MdssVa, 0x5008u) == 0u &&                             /* VIG0 source x,y */
++                  MmioR32(g_Sm8250MdssVa, 0x7008u) == g_PostInfo.Width / 2u &&          /* VIG1 source x,y */
++                  MmioR32(g_Sm8250MdssVa, 0x7034u) == vig0Unpack))) {
+                 g_Sm8250OrigUnpack = vig0Unpack;
+                 g_Sm8250CurUnpack = vig0Unpack;
+                 g_Sm8250ZeroCopyReady = TRUE;
+@@ -5832,6 +5852,77 @@ static BOOLEAN DispComputeDirectScanoutPa(ULONGLONG MdlBasePa, ULONGLONG BoSize,
+     return TRUE;
+ }
+ 
++/* pipa direct scanout: Parameters\\DirectScan 0 = copy as before, 1 = on but not in the first 3 minutes after a
++ * start (for tests), 2 = on. Looked at every 2 s.
++ * Off while the timing engine is stopped, and for good after 5 flips that did not latch. */
++static ULONGLONG g_PipaDirectNext;
++static ULONG g_PipaDirectOn, g_PipaDirectFails, g_PipaDirectUsSum, g_PipaDirectUsMax, g_PipaDirectN;
++
++static BOOLEAN DispPipaDirectAllowed(VOID)
++{
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || g_PipaDirectFails >= 5u) return FALSE;
++    if (KeQueryInterruptTime() >= g_PipaDirectNext) {
++        ULONG on = DispPipaParameter(L"DirectScan", 0u);
++        g_PipaDirectNext = KeQueryInterruptTime() + 20000000ULL;
++        if (on == 1u && KeQueryInterruptTime() < 1800000000ULL) on = 0u;
++        if (on != g_PipaDirectOn) LogPrint("pipa: direct scanout %s\n", on ? "on" : "off");
++        g_PipaDirectOn = on;
++    }
++    if (g_PipaDirectOn == 0u) return FALSE;
++    /* the copy path maps the line counter and the timer at its first frame */
++    return (BOOLEAN)(g_PipaIntf1 != NULL && g_PipaSyncTimer != NULL && !g_PipaSyncBroken &&
++                     (MmioR32(g_PipaIntf1, 0u) & 1u) != 0u);
++}
++
++static BOOLEAN DispPipaDirectLatched(ULONG Pa)
++{
++    LARGE_INTEGER f, t0 = KeQueryPerformanceCounter(&f), t;
++    ULONG i, us;
++    for (i = 0u; i < 80u; i++) {                        /* 80 x 0.5 ms */
++        if ((MmioR32(g_Sm8250MdssVa, SM8250_CTL0_FLUSH_OFF) & SM8250_CTL_FLUSH_VIG0) == 0u &&
++            MmioR32(g_Sm8250MdssVa, SM8250_VIG0_CUR_ADDR_OFF) == Pa &&
++            MmioR32(g_Sm8250MdssVa, SM8250_VIG0_CUR_ADDR_OFF + SM8250_VIG1_DELTA) == Pa) {
++            t = KeQueryPerformanceCounter(NULL);
++            us = (ULONG)(((t.QuadPart - t0.QuadPart) * 1000000LL) / f.QuadPart);
++            g_PipaDirectUsSum += us; g_PipaDirectN++;
++            if (us > g_PipaDirectUsMax) g_PipaDirectUsMax = us;
++            if ((g_PipaDirectN % 600u) == 0u) {
++                LogPrint("pipa: direct scanout, wait for the panel avg=%u us max=%u us, fails=%u\n",
++                         g_PipaDirectUsSum / 600u, g_PipaDirectUsMax, g_PipaDirectFails);
++                g_PipaDirectUsSum = 0u; g_PipaDirectUsMax = 0u;
++            }
++            return TRUE;
++        }
++        if (g_DisplayBlank) return FALSE;
++        (VOID)ExSetTimer(g_PipaSyncTimer, -5000LL, 0, NULL);
++        (VOID)KeWaitForSingleObject(g_PipaSyncTimer, Executive, KernelMode, FALSE, NULL);
++    }
++    if ((MmioR32(g_PipaIntf1, 0u) & 1u) != 0u) g_PipaDirectFails++;
++    LogPrint("pipa: direct flip not taken (fail %u): want=%08x now=%08x/%08x flush=%08x\n", g_PipaDirectFails, Pa,
++             MmioR32(g_Sm8250MdssVa, SM8250_VIG0_CUR_ADDR_OFF),
++             MmioR32(g_Sm8250MdssVa, SM8250_VIG0_CUR_ADDR_OFF + SM8250_VIG1_DELTA),
++             MmioR32(g_Sm8250MdssVa, SM8250_CTL0_FLUSH_OFF));
++    return FALSE;
++}
++
++/* Before the panel goes back to the framebuffer for good (buffer freed, mode change): put the current picture
++ * there, or an old one would flash up. */
++static VOID DispPipaKeepPicture(VOID)
++{
++    A740_BO *bo = g_Sm8250CurBo;
++    ULONG y;
++    ULONGLONG off;
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || bo == NULL || bo->KernelVa == NULL || g_FbVa == NULL || g_DisplayBlank ||
++        g_Sm8250CurUnpack != g_Sm8250OrigUnpack ||
++        (SIZE_T)g_PostInfo.Pitch * g_PostInfo.Height > g_FbBytes) return;
++    off = g_Sm8250LastPa - (ULONGLONG)MmGetPhysicalAddress(bo->KernelVa).QuadPart;
++    if (off > bo->Size || (ULONGLONG)g_Sm8250LastPitch * g_PostInfo.Height > bo->Size - off) return;
++    for (y = 0u; y < g_PostInfo.Height; y++) {
++        CopyRowBurst64((PUCHAR)g_FbVa + (SIZE_T)y * g_PostInfo.Pitch,
++                       (PUCHAR)bo->KernelVa + (SIZE_T)off + (SIZE_T)y * g_Sm8250LastPitch, g_PostInfo.Width * 4u);
++    }
++}
++
+ static BOOLEAN DispTrySm8250ZeroCopy(A740_ALLOCATION *Al, ULONG SrcPitch, ULONG CopyW, ULONG CopyH)
+ {
+     PMDL mdl;
+@@ -5844,6 +5935,9 @@ static BOOLEAN DispTrySm8250ZeroCopy(A740_ALLOCATION *Al, ULONG SrcPitch, ULONG
+         DispAllocHasUbwcHint(Al)) {
+         return FALSE;
+     }
++    if (PIPA_PORT && !DispPipaDirectAllowed()) {
++        return FALSE;
++    }
+     if (CopyW != g_PostInfo.Width || CopyH != g_PostInfo.Height) {
+         return FALSE;
+     }
+@@ -5912,13 +6006,23 @@ static BOOLEAN DispTrySm8250ZeroCopy(A740_ALLOCATION *Al, ULONG SrcPitch, ULONG
+     if (addrChanged) {
+         DispSm8250WaitFlushPassive();
+         if (wantUnpack != g_Sm8250CurUnpack) {
+-            MmioW32(g_Sm8250MdssVa, SM8250_VIG0_UNPACK_OFF, wantUnpack);
++            DispSm8250PipeW(SM8250_VIG0_UNPACK_OFF, wantUnpack);
+             g_Sm8250CurUnpack = wantUnpack;
+         }
+-        MmioW32(g_Sm8250MdssVa, SM8250_VIG0_SRC0_ADDR_OFF, (ULONG)basePa);
+-        MmioW32(g_Sm8250MdssVa, SM8250_VIG0_YSTRIDE0_OFF, SrcPitch);
++        DispSm8250PipeW(SM8250_VIG0_SRC0_ADDR_OFF, (ULONG)basePa);
++        DispSm8250PipeW(SM8250_VIG0_YSTRIDE0_OFF, SrcPitch);
+         KeMemoryBarrier();
+         MmioW32(g_Sm8250MdssVa, SM8250_CTL0_FLUSH_OFF, SM8250_CTL_FLUSH_VIG0);
++#if PIPA_PORT
++        /* Windows may reuse the previous buffer as soon as this flip is reported, so report it only when
++         * both pipes really scan the new one. */
++        if (!DispPipaDirectLatched((ULONG)basePa)) {
++            g_Sm8250LastPa = basePa;                    /* the caller copies, then goes back to the framebuffer */
++            g_Sm8250LastPitch = SrcPitch;
++            g_Sm8250CurBo = Al->Bo;
++            return FALSE;
++        }
++#endif
+     }
+ 
+     DispNoteConsumer(Al->Bo);
+@@ -6861,6 +6965,7 @@ VOID DispSystemDisplayEnable(VOID)
+         g_CursorTarget[0].Draining = TRUE;
+     }
+     g_ZeroCopyHwVerified = FALSE;
++    DispSm8250RevertToSplash(FALSE);          /* crash screen is drawn into the framebuffer */
+     InterlockedExchange(&g_DisplayBlank, 0);
+     if (g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa)) {
+         ULONG fbPa = (ULONG)g_PostInfo.PhysicAddress.QuadPart;
+-- 
+2.43.0
+

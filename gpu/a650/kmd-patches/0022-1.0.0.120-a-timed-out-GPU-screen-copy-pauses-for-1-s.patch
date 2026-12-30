@@ -1,0 +1,119 @@
+From fdd447f97bfc02d8f0c9f23a00a572429dafe7a3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 16:01:08 +0530
+Subject: [PATCH 22/25] 1.0.0.120: a timed-out GPU screen copy pauses for 1 s
+ instead of switching to the CPU copy until reboot
+
+---
+ kmd/src/disp.c | 11 +++++------
+ kmd/src/hw.c   | 31 +++++++++++++++++++++++++++++--
+ 2 files changed, 34 insertions(+), 8 deletions(-)
+
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index cf020a7..34f160a 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -6697,18 +6697,16 @@ static ULONG DispPanelScanoutLocked(VOID)
+                         }
+ #endif
+                         t0 = KeQueryPerformanceCounter(&freq);
+-                        BOOLEAN gpuDone = FALSE;
++                        BOOLEAN gpuDone = FALSE, gpuFailed = FALSE;
+                         if (PIPA_PORT && g_GpuScanCopy && !writeToStage && swRot == 0u && !g_LutActive &&
+                             g_LastDirectPa == 0ULL && g_Sm8250LastPa == 0ULL &&
+                             copyW == fbW && copyH == fbH) {
+-                            BOOLEAN failed = FALSE;
+                             BOOLEAN coherent = (BOOLEAN)(al->Bo == NULL || !BoIsWc(al->Bo));
+                             gpuDone = HwScanCopy(src, srcPitch, coherent,
+                                                  (ULONGLONG)g_PostInfo.PhysicAddress.QuadPart, g_PostInfo.Pitch,
+-                                                 g_FbBytes, copyW, copyH, isRgba, &failed);
+-                            if (failed) {
+-                                g_GpuScanCopy = FALSE;      /* stays off until the next boot */
+-                                LogPrint("disp: GPU screen copy disabled, using CPU copy\n");
++                                                 g_FbBytes, copyW, copyH, isRgba, &gpuFailed);
++                            if (gpuFailed) {
++                                forceAll = TRUE;            /* a late GPU copy can overwrite the framebuffer */
+                             }
+                             if (gpuDone) {
+                                 dirtyRows = copyH;
+@@ -6728,6 +6726,7 @@ static ULONG DispPanelScanoutLocked(VOID)
+                             DispPipaWaitScanStart(FALSE);   /* CPU fallback needs the other sync point */
+                         }
+ #endif
++                        if (gpuFailed) g_ShadowDirty = TRUE;
+                         if (gpuDone) {
+                             /* frame already in the framebuffer */
+                             g_ShadowDirty = TRUE;       /* shadow no longer matches the panel */
+diff --git a/kmd/src/hw.c b/kmd/src/hw.c
+index 754e6aa..feb62d7 100644
+--- a/kmd/src/hw.c
++++ b/kmd/src/hw.c
+@@ -6759,6 +6759,10 @@ static ULONGLONG     g_ScDstPa;
+ static SIZE_T        g_ScDstBytes;
+ static ULONG         g_ScStamp;
+ static ULONG         g_ScSeq;
++static ULONG         g_ScPendFence;     /* timed-out copy the GPU still owns (0 = none) */
++static ULONGLONG     g_ScResumeAt;      /* interrupt time before which the CPU copies */
++static ULONG         g_ScTimeouts;
++#define SCANCOPY_BACKOFF_100NS 10000000ULL   /* 1 s */
+ static KMUTEX        g_ScLock;
+ static volatile LONG g_ScLockInit;
+ 
+@@ -6776,6 +6780,7 @@ static VOID ScanCopyForget(VOID)   /* default AS is being destroyed: page tables
+         g_ScSlot[i].Pages = 0;
+     }
+     g_ScDstIova = 0ULL; g_ScDstPa = 0ULL; g_ScDstBytes = 0;
++    g_ScPendFence = 0u; g_ScResumeAt = 0ULL;
+     KeReleaseMutex(&g_ScLock, FALSE);
+ }
+ 
+@@ -6862,7 +6867,9 @@ static BOOLEAN ScanCopyInitLocked(ULONGLONG DstPa, SIZE_T DstBytes)
+ }
+ 
+ /* TRUE = the whole frame is in the framebuffer. FALSE = caller must CPU-copy.
+- * *Failed is set only when the GPU accepted the work and did not finish it. */
++ * *Failed: a copy timed out (now or within the last second), so the framebuffer
++ * may still receive an old frame and the CPU copy must be a full one. The IB and
++ * the source mapping stay untouched until the late copy has finished. */
+ BOOLEAN HwScanCopy(const UCHAR *SrcVa, ULONG SrcPitch, BOOLEAN SrcCoherent, ULONGLONG DstPa, ULONG DstPitch,
+                    SIZE_T DstBytes, ULONG Width, ULONG Height, BOOLEAN SwapRB, PBOOLEAN Failed)
+ {
+@@ -6884,6 +6891,24 @@ BOOLEAN HwScanCopy(const UCHAR *SrcVa, ULONG SrcPitch, BOOLEAN SrcCoherent, ULON
+     if (InterlockedCompareExchange(&g_ScLockInit, 2, 2) != 2) return FALSE;
+ 
+     KeWaitForSingleObject(&g_ScLock, Executive, KernelMode, FALSE, NULL);
++    if (g_ScPendFence != 0u) {
++        if (!HwIsFenceDone(g_ScPendFence)) {
++            *Failed = TRUE;
++            KeReleaseMutex(&g_ScLock, FALSE);
++            return FALSE;
++        }
++        g_ScPendFence = 0u;
++        g_ScResumeAt = KeQueryInterruptTime() + SCANCOPY_BACKOFF_100NS;
++    }
++    if (g_ScResumeAt != 0ULL) {
++        if (KeQueryInterruptTime() < g_ScResumeAt) {
++            *Failed = TRUE;
++            KeReleaseMutex(&g_ScLock, FALSE);
++            return FALSE;
++        }
++        g_ScResumeAt = 0ULL;
++        LogPrint("hw: scan copy resumed after timeout #%u\n", g_ScTimeouts);
++    }
+     if (!ScanCopyInitLocked(DstPa, DstBytes) ||
+         (src = ScanCopyMapSrcLocked(SrcVa, (SIZE_T)SrcPitch * (Height - 1u) + (SIZE_T)Width * 4u, SrcCoherent)) == 0ULL) {
+         KeReleaseMutex(&g_ScLock, FALSE);
+@@ -6940,7 +6965,9 @@ BOOLEAN HwScanCopy(const UCHAR *SrcVa, ULONG SrcPitch, BOOLEAN SrcCoherent, ULON
+     }
+     if (!HwWaitFenceEx(fence, 100u, FALSE)) {
+         *Failed = TRUE;
+-        LogPrint("hw: scan copy did not complete (fence=%u)\n", fence);
++        g_ScPendFence = fence;
++        g_ScTimeouts++;
++        LogPrint("hw: scan copy did not complete in 100 ms (fence=%u, timeout #%u), CPU copy for now\n", fence, g_ScTimeouts);
+         KeReleaseMutex(&g_ScLock, FALSE);
+         return FALSE;
+     }
+-- 
+2.43.0
+

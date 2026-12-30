@@ -10,6 +10,7 @@ ported from [SharkyWoA](https://github.com/SharkyWoA)'s Adreno 740 stack. AGPL-3
 | `Adreno650.inf`, `switch.ps1`, `revert.ps1` | install one boot at a time with automatic revert. **Paths and the revert target are specific to the author's tablet** (it falls back to an older driver that is not published) |
 | `umd/build.sh` | Turnip + DXVK D3D11 UMD, ARM64 |
 | `umd/x64/` | ARM64EC build and ARM64X forwarder so x64 apps use the GPU |
+| `umd/gl/` | OpenGL 4.6 (Zink) for ARM64/x64/x86, x86 Turnip and x86 D3D11 UMD; `glinst.ps1` uses the author's paths |
 | `umd/d3d12/` | D3D12 UMD: vkd3d-proton + the SharkyWoA WDDM bridge, patch and build script (not yet run end to end as a script) |
 
 ## State (2026-12-24)
@@ -17,7 +18,7 @@ ported from [SharkyWoA](https://github.com/SharkyWoA)'s Adreno 740 stack. AGPL-3
 - D3D12: a simple test draws correctly (ARM64 and x64). DXIL shaders and real games are untested.
   `PIPA_D3D12_SM6=1` exposes shader model 6.x although A650 lacks `getfiberid`, so quad ops and non-compute wave ops do not work.
 - The GPU copies each frame to the panel (~3.5 ms; CPU fallback ~10 ms). Since 1.0.0.109 the software vsync follows the measured panel period: desktop compositing measures 119 fps idle and 118-119 scrolling; Start menu and Settings opening still drop a few frames (DwmFlush sampling, single run). `GpuScanCopy=0` (DWORD, `HKLM\SYSTEM\CurrentControlSet\Services\Adreno650\Parameters`) turns the GPU copy off.
-- No 32-bit (x86) UMD; D3D9 / OpenGL / Vulkan for applications are not set up.
+- OpenGL 4.6 (Zink on Turnip) for ARM64, x64 and x86 apps, and a 32-bit D3D11 UMD: `umd/gl/` (28 Dec). Neither is tested broadly.
 - Firmware comes from your own device and is not included.
 
 ## Standby changes (1.0.0.110 - 1.0.0.119, patches 0012-0021)
@@ -25,3 +26,9 @@ Registry values under `HKLM\SYSTEM\CurrentControlSet\Services\Adreno650\Paramete
 - `ScreenOffStopsScanout`, `ScreenOffGpuOff`: stop the scanout and put the GPU to sleep while the screen is off; the GPU sleeps again after 2 s idle.
 - `ScreenOffGatesDsiClocks`, `ScreenOffPanelSleep`: optional. `ScreenOffGatesMdpClocks`: leave it at 0 (no saving, and the one wake attempt with it failed).
 - Standby log in `C:\Windows\pipa-standby.log` (clocks, power domains, AOSS sleep counters).
+
+## 1.0.0.120 - 1.0.0.123 (patches 0022-0025)
+- 120: a timed-out GPU screen copy pauses for 1 s instead of using the CPU copy until restart.
+- 121: `DirectScan` shows full-screen flips directly from the display hardware (0 off, default; the author's tablet runs 2).
+- 122: `DisplayPort` (default 0): USB-C DisplayPort output. **Not working yet**, no picture on a TV so far; leave it at 0.
+- 123: keeps the display reference source (REFGEN) on. Without it the screen flickers black after a USB role change.

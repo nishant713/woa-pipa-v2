@@ -1,0 +1,1090 @@
+From de1c295009f816d5f91047f1a085d3f7df9c101b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 18:40:24 +0530
+Subject: [PATCH 24/25] 1.0.0.122: DisplayPort for SM8250/pipa (QMP v4 PHY,
+ dispcc-sm8250, DPU 6.0 INTF_0, PS5169/FSA4480 on QUP2),
+ Parameters\DisplayPort, default off
+
+---
+ kmd/src/disp.c                     | 153 +++++++++++++++++------------
+ kmd/src/dp.c                       | 111 +++++++++++++++++++--
+ kmd/src/dp.h                       |   1 +
+ kmd/src/dp_hw_core.c               |  92 +++++++++++++++--
+ kmd/src/dp_hw_core.h               |   9 ++
+ kmd/src/dp_sm8250.h                | 118 ++++++++++++++++++++++
+ kmd/tests/test_dp_linux1to1_host.c |  42 +++++---
+ 7 files changed, 433 insertions(+), 93 deletions(-)
+ create mode 100644 kmd/src/dp_sm8250.h
+
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index 02b9141..e17f367 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -662,6 +662,24 @@ static BOOLEAN IsG116GateOpenQuiet(volatile UCHAR *Cc)
+             (cfgGdscr & 0x00018000u) == 0x00010000u) ? TRUE : FALSE;
+ }
+ 
++#if PIPA_PORT
++/* pipa: the second screen (DisplayPort) has its own register windows, mapped only when Parameters\\DisplayPort is 1.
++ * g_MdpVa / g_DispCcVa stay NULL here, so none of the other chip's panel code can run. */
++static volatile UCHAR *g_DpMdpVa, *g_DpDispCcVa;
++static volatile LONG   g_PipaMdpGated;
++static BOOLEAN DpGateOpen(volatile UCHAR *Cc)
++{
++    if (Cc == NULL || g_PipaMdpGated != 0) return FALSE;
++    return ((MmioR32(Cc, 0x3000u) & 0x80000007u) == 0x80000000u &&      /* display power domain on */
++            (MmioR32(Cc, 0x2080u) & 0x80000001u) == 1u &&               /* config bus */
++            (MmioR32(Cc, 0x200Cu) & 0x80000001u) == 1u) ? TRUE : FALSE; /* display engine */
++}
++#else
++#define g_DpMdpVa      g_MdpVa
++#define g_DpDispCcVa   g_DispCcVa
++#define DpGateOpen(cc) IsG116GateOpenQuiet(cc)
++#endif
++
+ /* Preserve underruns for DispReadTop0UdrStatus even when a VSYNC clears TOP0. */
+ static ULONG DispAckTop0(VOID)
+ {
+@@ -3355,12 +3373,12 @@ static BOOLEAN DpVsyncNotifyRoutine(PVOID Ctx)
+         LONG ticks = InterlockedIncrement(&g_DpMpoPendingTicks);
+         if (InterlockedCompareExchange(&g_DpMpoFlushNeedsHwCheck, 0, 0) != 0 &&
+             InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 &&
+-            g_MdpVa != NULL && g_DispCcVa != NULL &&
+-            IsG116GateOpenQuiet(g_DispCcVa)) {
++            g_DpMdpVa != NULL && g_DpDispCcVa != NULL &&
++            DpGateOpen(g_DpDispCcVa)) {
+             int dualLm = (int)InterlockedCompareExchange(&g_DpActiveDualLm, 0, 0);
+             ULONG dpFlushMask = dualLm ? ((1u << 2) | (1u << 18)) : (1u << 2);
+-            ULONG ctlFlush = MmioR32(g_MdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH);
+-            ULONG curFrame = MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT);
++            ULONG ctlFlush = MmioR32(g_DpMdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH);
++            ULONG curFrame = MmioR32(g_DpMdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT);
+             ULONG flipFrame = (ULONG)InterlockedCompareExchange(&g_DpMpoFlushFrameCount, 0, 0);
+             latched = a740_dpu_is_flip_latched(ctlFlush, dpFlushMask, curFrame, flipFrame, ticks) ? TRUE : FALSE;
+         }
+@@ -3386,8 +3404,8 @@ static BOOLEAN DpVsyncNotifyRoutine(PVOID Ctx)
+ 
+     if (g_DpCurUbwc &&
+         InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 &&
+-        g_MdpVa != NULL && g_DispCcVa != NULL &&
+-        IsG116GateOpenQuiet(g_DispCcVa) &&
++        g_DpMdpVa != NULL && g_DpDispCcVa != NULL &&
++        DpGateOpen(g_DpDispCcVa) &&
+         InterlockedCompareExchange(&g_DpDirectFlipBusy, 1, 0) == 0) {
+         if (g_DpCurUbwc) {
+             A740_DP_HW_IO dpIo;
+@@ -3452,9 +3470,9 @@ static LONGLONG DispComputeNextDpVsyncDelay100ns(BOOLEAN InitialSnap)
+      * curLine > 0 after hardware latch on every single VSync tick while leaving >91% of the
+      * frame for DWM/app flips. */
+     if (InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 &&
+-        g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa) &&
++        g_DpMdpVa != NULL && g_DpDispCcVa != NULL && DpGateOpen(g_DpDispCcVa) &&
+         vAct > 0u && vTot > vAct && vTot <= 6000u) {
+-        ULONG curLine = MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_LINE_COUNT);
++        ULONG curLine = MmioR32(g_DpMdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_LINE_COUNT);
+         if (curLine < vTot) {
+             UINT vStart = (g_DpCommitTiming.v_blank > g_DpCommitTiming.v_front_porch)
+                         ? (g_DpCommitTiming.v_blank - g_DpCommitTiming.v_front_porch) : 0u;
+@@ -4175,6 +4193,20 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
+     DispLoadPanelStretchReg();
+ #if PIPA_PORT
+     DispPipaMeasurePanel();
++    g_DpPipaEnabled = (BOOLEAN)(DispPipaParameter(L"DisplayPort", 0u) == 1u);
++    if (g_DpPipaEnabled) {
++        PHYSICAL_ADDRESS dpa;
++        ULONG cap = DispPipaParameter(L"DpMaxRate", 0x14u);           /* 0x06 1.62, 0x0A 2.7, 0x14 5.4 Gbit/s per lane */
++        a740_dp_rate_cap = (uint8_t)(cap == 0x06u || cap == 0x0Au ? cap : 0x14u);
++        dpa.QuadPart = SM8250_MDSS_BASE_PA + 0x1000LL;
++        if (g_DpMdpVa == NULL) g_DpMdpVa = (volatile UCHAR *)MmMapIoSpaceEx(dpa, MDP_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
++        dpa.QuadPart = SHENG_PA_DISP_CC;
++        if (g_DpDispCcVa == NULL) g_DpDispCcVa = (volatile UCHAR *)MmMapIoSpaceEx(dpa, 0x10000u, PAGE_READWRITE | PAGE_NOCACHE);
++        if (g_DpMdpVa == NULL || g_DpDispCcVa == NULL) g_DpPipaEnabled = FALSE;
++        else LogPrint("dp: display engine gate %s, INTF_0 en=%x status=%x\n", DpGateOpen(g_DpDispCcVa) ? "open" : "closed",
++                      MmioR32(g_DpMdpVa, DPU9_INTF0_OFFSET), MmioR32(g_DpMdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_STATUS));
++    }
++    DpInitAndProbe();
+ #endif
+     if (g_DispPowerCbReg == NULL) {
+         NTSTATUS pst = PoRegisterPowerSettingCallback(
+@@ -4470,7 +4502,7 @@ VOID DispAllocDestroyed(A740_ALLOCATION *Al)
+             A740_DP_HW_IO mdpIo;
+             DispDpMakeMdpIo(&mdpIo);
+             DispLockDpFlipPassive();
+-            ULONG before = MmioR32(g_MdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH);
++            ULONG before = MmioR32(g_DpMdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH);
+             int dpDual = (int)InterlockedCompareExchange(&g_DpActiveDualLm, 0, 0);
+             int dpTeardown = (g_DpCurUbwc || g_DpCurSrcFmt != DPU9_FMT_XRGB8888 ||
+                               g_DpCurUnpack != DPU9_UNPACK_BGRX) ? 1 : 0;
+@@ -4526,7 +4558,7 @@ BOOLEAN DispScanoutBusy(const A740_BO *Bo, PBOOLEAN VsyncWake)
+         if (queued && g_MpoActive && g_MpoLayers[l].Enabled && al && al->Bo == Bo) busy = TRUE;
+     }
+     if (g_DpActive) {
+-        if (canRead) a740_scan_latch(&g_DpScan, MmioR32(g_MdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH));
++        if (canRead) a740_scan_latch(&g_DpScan, MmioR32(g_DpMdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH));
+         al = g_DpFlipAlloc;
+         if (a740_scan_owns(&g_DpScan, Bo->ScanId)) {
+             busy = TRUE;
+@@ -6667,9 +6699,9 @@ static ULONG DispPanelScanoutLocked(VOID)
+                             BOOLEAN needFlip = (BOOLEAN)((!onCloneBuf) || fmtChanged ||
+                                                          (useDoubleBuf ? (dst1Rows > 0u) : (g_DpLastDirectPa != dst1Pa)));
+                             ULONG dpFrameBefore = (g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa))
+-                                                ? MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT) : 0u;
++                                                ? MmioR32(g_DpMdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT) : 0u;
+                             ULONG dpCtlFlushBefore = (g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa))
+-                                                   ? MmioR32(g_MdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH) : 0u;
++                                                   ? MmioR32(g_DpMdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH) : 0u;
+                             ULONG dpFlushMask = dualLm ? ((1u << 2) | (1u << 18)) : (1u << 2);
+                             if (needFlip) {
+                                 A740_DP_HW_IO dpIo;
+@@ -7006,21 +7038,21 @@ VOID DispSystemWrite(PVOID Src, UINT W, UINT H, UINT Stride, UINT X, UINT Y)
+ static uint32_t DispMdpIoRd32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off)
+ {
+     UNREFERENCED_PARAMETER(ctx);
+-    if (reg != A740_DP_MMIO_MDP || g_MdpVa == NULL || g_DispCcVa == NULL ||
+-        off >= MDP_SIZE || !IsG116GateOpenQuiet(g_DispCcVa)) {
++    if (reg != A740_DP_MMIO_MDP || g_DpMdpVa == NULL || g_DpDispCcVa == NULL ||
++        off >= MDP_SIZE || !DpGateOpen(g_DpDispCcVa)) {
+         return 0U;
+     }
+-    return MmioR32(g_MdpVa, off);
++    return MmioR32(g_DpMdpVa, off);
+ }
+ 
+ static void DispMdpIoWr32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off, uint32_t val)
+ {
+     UNREFERENCED_PARAMETER(ctx);
+-    if (reg != A740_DP_MMIO_MDP || g_MdpVa == NULL || g_DispCcVa == NULL ||
+-        off >= MDP_SIZE || !IsG116GateOpenQuiet(g_DispCcVa)) {
++    if (reg != A740_DP_MMIO_MDP || g_DpMdpVa == NULL || g_DpDispCcVa == NULL ||
++        off >= MDP_SIZE || !DpGateOpen(g_DpDispCcVa)) {
+         return;
+     }
+-    MmioW32(g_MdpVa, off, val);
++    MmioW32(g_DpMdpVa, off, val);
+ }
+ 
+ static void DispMdpIoUdelay(void *ctx, uint32_t us)
+@@ -7056,7 +7088,7 @@ static VOID DispDpResetCloneSwapState(VOID)
+ 
+ static ULONG DispDpWaitCloneFlipLatch(VOID)
+ {
+-    if (!g_DpCloneFlipPending || g_MdpVa == NULL || g_DispCcVa == NULL || !IsG116GateOpenQuiet(g_DispCcVa)) {
++    if (!g_DpCloneFlipPending || g_DpMdpVa == NULL || g_DpDispCcVa == NULL || !DpGateOpen(g_DpDispCcVa)) {
+         g_DpCloneFlipPending = FALSE;
+         return 0u;
+     }
+@@ -7066,8 +7098,8 @@ static ULONG DispDpWaitCloneFlipLatch(VOID)
+     LONGLONG maxTicks = (freq.QuadPart > 0) ? ((freq.QuadPart * 22LL) / 1000LL) : 0LL;
+ 
+     while (InterlockedCompareExchange(&g_DpActive, 0, 0) != 0) {
+-        ULONG fl = MmioR32(g_MdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH);
+-        ULONG fc = MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT);
++        ULONG fl = MmioR32(g_DpMdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH);
++        ULONG fc = MmioR32(g_DpMdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT);
+         if ((fl & flushMask) == 0u && fc != g_DpCloneFlipFrame) {
+             break;
+         }
+@@ -7307,14 +7339,14 @@ static VOID DispDpPipelineDisable(VOID)
+ 
+         DispDpMakeMdpIo(&io);
+         a740_dpu9_dp_disable(&io);
+-        if (g_CursorReserved && IsG116GateOpenQuiet(g_DispCcVa) &&
+-            !(MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_STATUS) & 1u) &&
+-            !(MmioR32(g_MdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_SW_RESET) & 1u))
++        if (g_CursorReserved && DpGateOpen(g_DpDispCcVa) &&
++            !(MmioR32(g_DpMdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_STATUS) & 1u) &&
++            !(MmioR32(g_DpMdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_SW_RESET) & 1u))
+             RtlZeroMemory(&g_CursorTarget[1], sizeof(g_CursorTarget[1]));
+         RtlZeroMemory(&g_DpScan, sizeof(g_DpScan));
+         LogPrint("disp: DPU9 INTF_0 (DP) pipeline disabled (intfSt=0x%x)\n",
+-                 (g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa))
+-                     ? MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_STATUS) : 0u);
++                 (g_DpMdpVa != NULL && g_DpDispCcVa != NULL && DpGateOpen(g_DpDispCcVa))
++                     ? MmioR32(g_DpMdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_STATUS) : 0u);
+     }
+ }
+ 
+@@ -7355,7 +7387,7 @@ static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing)
+     /* Ensure GPU/VSync are awake (e.g. if Target 0 entered D3 before Target 1 came up) */
+     DispExitLowPower();
+ 
+-    if (g_MdpVa == NULL || g_DispCcVa == NULL || !IsG116GateOpen(g_DispCcVa, FALSE)) {
++    if (g_DpMdpVa == NULL || g_DpDispCcVa == NULL || !DpGateOpen(g_DpDispCcVa)) {
+         return FALSE;
+     }
+ 
+@@ -7385,11 +7417,11 @@ static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing)
+     KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+     DispDpMakeMdpIo(&io);
+     if (a740_dpu9_dp_setup_pipeline(&io, Timing, (uint32_t)g_DpStagingPa, g_DpStagingPitch) == 0) {
+-        ULONG vig2Addr = MmioR32(g_MdpVa, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC0_ADDR);
+-        ULONG vig3Addr = MmioR32(g_MdpVa, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC0_ADDR);
+-        ULONG ctlFlush = MmioR32(g_MdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH);
+-        ULONG intfEn   = MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_TIMING_ENGINE_EN);
+-        ULONG m3dMode  = MmioR32(g_MdpVa, DPU9_MERGE_3D_1_OFFSET + DPU9_MERGE_3D_MODE);
++        ULONG vig2Addr = MmioR32(g_DpMdpVa, DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SRC0_ADDR);
++        ULONG vig3Addr = MmioR32(g_DpMdpVa, DPU9_SSPP_VIG3_OFFSET + DPU9_SSPP_SRC0_ADDR);
++        ULONG ctlFlush = MmioR32(g_DpMdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH);
++        ULONG intfEn   = MmioR32(g_DpMdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_TIMING_ENGINE_EN);
++        ULONG m3dMode  = MmioR32(g_DpMdpVa, DPU9_MERGE_3D_1_OFFSET + DPU9_MERGE_3D_MODE);
+         int dualLm     = a740_dpu9_dp_needs_dual_lm(Timing);
+         g_DpCommitTiming = *Timing;
+         g_DpLastDirectPa = g_DpStagingPa;
+@@ -7423,8 +7455,8 @@ static BOOLEAN DispDpPipelineEnable(const A740_DP_TIMING *Timing)
+         RtlZeroMemory(&g_CursorTarget[1], sizeof(g_CursorTarget[1]));
+         InterlockedExchange(&g_DpActive, 1);
+         DispCursorQueue(2);
+-        ULONG mdpRcgr  = (g_DispCcVa != NULL) ? MmioR32(g_DispCcVa, 0x80DCu) : 0u;
+-        ULONG intfIntr = (g_MdpVa != NULL) ? MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + 0x2C4u) : 0u;
++        ULONG mdpRcgr  = (g_DpDispCcVa != NULL) ? MmioR32(g_DpDispCcVa, PIPA_PORT ? 0x20CCu : 0x80DCu) : 0u;
++        ULONG intfIntr = (g_DpMdpVa != NULL) ? MmioR32(g_DpMdpVa, DPU9_INTF0_OFFSET + 0x2C4u) : 0u;
+         LogPrint("disp: DPU9 INTF_0 (%s) LIVE %ux%u@%uHz fbPa=0x%llx vig2=0x%x vig3=0x%x m3d=0x%x intfEn=%u ctlFl=0x%x mdpCfg=0x%x intr=0x%x\n",
+                  dualLm ? "DUAL-LM VIG2+3->LM2+3->M3D1->CTL2" : "VIG2->LM2->PP2->CTL2",
+                  Timing->h_active, Timing->v_active, Timing->refresh_hz, g_DpStagingPa,
+@@ -7454,7 +7486,7 @@ static BOOLEAN DispTryImmediateDpDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRES
+     BOOLEAN isUbwc = FALSE;
+     A740_DPU9_UBWC_LAYOUT ubwc = { 0 };
+ 
+-    if (!g_DispStarted || !g_MdssSmmuActive || g_MdpVa == NULL || g_DispCcVa == NULL ||
++    if (!g_DispStarted || !g_MdssSmmuActive || g_DpMdpVa == NULL || g_DpDispCcVa == NULL ||
+         InterlockedCompareExchange(&g_DpActive, 0, 0) == 0 ||
+         InterlockedCompareExchange(&g_DpVisible, 0, 0) == 0 ||
+         Al == NULL || Al->Bo == NULL || Al->Bo->Mdl == NULL) {
+@@ -7518,7 +7550,7 @@ static BOOLEAN DispTryImmediateDpDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRES
+             return FALSE;
+         }
+     }
+-    if (!IsG116GateOpenQuiet(g_DispCcVa)) {
++    if (!DpGateOpen(g_DpDispCcVa)) {
+         return FALSE;
+     }
+     ULONG wantSrcFmt = a740_dpu9_src_format_for_d3d(Al->Desc.format, 0, isUbwc ? 1 : 0);
+@@ -7538,8 +7570,8 @@ static BOOLEAN DispTryImmediateDpDirectFlip(A740_ALLOCATION *Al, PHYSICAL_ADDRES
+                                                    ubwc.flag_pitch != g_DpCurFlagPitch)
+                                                 : (srcPitch != g_DpCurPixPitch));
+         BOOLEAN addrChanged = (BOOLEAN)(basePa != g_DpLastDirectPa || modeChanged || pitchChanged);
+-        ULONG frameBefore = MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT);
+-        ULONG ctlFlushBefore = MmioR32(g_MdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH);
++        ULONG frameBefore = MmioR32(g_DpMdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT);
++        ULONG ctlFlushBefore = MmioR32(g_DpMdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH);
+         ULONG dpFlushMask = dualLm ? ((1u << 2) | (1u << 18)) : (1u << 2);
+         DispDpMakeMdpIo(&io);
+         if (addrChanged) {
+@@ -7623,7 +7655,7 @@ static ULONG DispDpScanoutLocked(VOID)
+         DispDpMakeMdpIo(&io);
+ 
+         /* Ensure MDSS SMMU bypass is active even in Second-screen-only mode before Target 0 ever scans out */
+-        if (!g_MdssSmmuActive && !g_MdssSmmuAttempted && g_DispCcVa != NULL && IsG116GateOpen(g_DispCcVa, FALSE)) {
++        if (!g_MdssSmmuActive && !g_MdssSmmuAttempted && g_DpDispCcVa != NULL && DpGateOpen(g_DpDispCcVa)) {
+             g_MdssSmmuAttempted = TRUE;
+             if (!DispSetupMdssSmmuBypass()) {
+                 g_ZeroCopyHwVerified = FALSE;
+@@ -7658,10 +7690,10 @@ static ULONG DispDpScanoutLocked(VOID)
+                     BOOLEAN addrChanged = (BOOLEAN)(basePa != g_DpLastDirectPa || modeChanged ||
+                                                     ubwc.pixel_pitch != g_DpCurPixPitch ||
+                                                     ubwc.flag_pitch != g_DpCurFlagPitch);
+-                    ULONG frameBefore = (g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa))
+-                                      ? MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT) : 0u;
+-                    ULONG ctlFlushBefore = (g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa))
+-                                         ? MmioR32(g_MdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH) : 0u;
++                    ULONG frameBefore = (g_DpMdpVa != NULL && g_DpDispCcVa != NULL && DpGateOpen(g_DpDispCcVa))
++                                      ? MmioR32(g_DpMdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT) : 0u;
++                    ULONG ctlFlushBefore = (g_DpMdpVa != NULL && g_DpDispCcVa != NULL && DpGateOpen(g_DpDispCcVa))
++                                         ? MmioR32(g_DpMdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH) : 0u;
+                     ULONG dpFlushMask = dualLm ? ((1u << 2) | (1u << 18)) : (1u << 2);
+                     if (addrChanged) {
+                         InterlockedExchange(&al->Bo->IsUbwcScanout, 1);
+@@ -7679,7 +7711,7 @@ static ULONG DispDpScanoutLocked(VOID)
+                     (void)a740_dpu9_dp_observe_ubwc_errors(&io, dualLm, &g_UbwcErrState);
+                     DispDpRecordCommittedFlip(addr, (ULONGLONG)dpPendingId, addrChanged,
+                                               frameBefore, ctlFlushBefore, dpFlushMask,
+-                                              (g_MdpVa != NULL) ? TRUE : FALSE, al->Bo, TRUE);
++                                              (g_DpMdpVa != NULL) ? TRUE : FALSE, al->Bo, TRUE);
+                     g_DpScanCount++;
+                     g_DpZeroCopyCount++;
+                     InterlockedExchange(&g_DpDirectFlipBusy, 0);
+@@ -7728,10 +7760,10 @@ static ULONG DispDpScanoutLocked(VOID)
+                 }
+                 BOOLEAN fmtChanged = (BOOLEAN)(g_DpCurUbwc || wantSrcFmt != g_DpCurSrcFmt || wantUnpack != g_DpCurUnpack);
+                 BOOLEAN addrChanged = (BOOLEAN)(basePa != g_DpLastDirectPa || srcPitch != g_DpCurPixPitch || fmtChanged);
+-                ULONG frameBefore = (g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa))
+-                                  ? MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT) : 0u;
+-                ULONG ctlFlushBefore = (g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa))
+-                                     ? MmioR32(g_MdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH) : 0u;
++                ULONG frameBefore = (g_DpMdpVa != NULL && g_DpDispCcVa != NULL && DpGateOpen(g_DpDispCcVa))
++                                  ? MmioR32(g_DpMdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT) : 0u;
++                ULONG ctlFlushBefore = (g_DpMdpVa != NULL && g_DpDispCcVa != NULL && DpGateOpen(g_DpDispCcVa))
++                                     ? MmioR32(g_DpMdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH) : 0u;
+                 ULONG dpFlushMask = dualLm ? ((1u << 2) | (1u << 18)) : (1u << 2);
+                 if (addrChanged) {
+                     a740_dpu9_dp_flip_dual_linear(&io, (uint32_t)basePa, srcPitch,
+@@ -7746,13 +7778,13 @@ static ULONG DispDpScanoutLocked(VOID)
+                 }
+                 DispDpRecordCommittedFlip(addr, (ULONGLONG)dpPendingId, addrChanged,
+                                           frameBefore, ctlFlushBefore, dpFlushMask,
+-                                          (g_MdpVa != NULL) ? TRUE : FALSE, al->Bo, TRUE);
++                                          (g_DpMdpVa != NULL) ? TRUE : FALSE, al->Bo, TRUE);
+                 g_DpScanCount++;
+                 g_DpZeroCopyCount++;
+                 InterlockedExchange(&g_DpDirectFlipBusy, 0);
+                 if (g_DpZeroCopyCount <= 10u || (g_DpZeroCopyCount % 300u) == 0u) {
+-                    ULONG fcnt = (g_MdpVa != NULL) ? MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT) : 0u;
+-                    ULONG intr = (g_MdpVa != NULL) ? MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + 0x2C4u) : 0u;
++                    ULONG fcnt = (g_DpMdpVa != NULL) ? MmioR32(g_DpMdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT) : 0u;
++                    ULONG intr = (g_DpMdpVa != NULL) ? MmioR32(g_DpMdpVa, DPU9_INTF0_OFFSET + 0x2C4u) : 0u;
+                     if (al->Bo->KernelVa != NULL) {
+                         const volatile ULONG *pix = (const volatile ULONG *)((const UCHAR *)al->Bo->KernelVa + al->Desc.bo_offset);
+                         ULONG p0 = pix[0];
+@@ -7817,13 +7849,13 @@ static ULONG DispDpScanoutLocked(VOID)
+                                                    g_DpCurSrcFmt != DPU9_FMT_XRGB8888 ||
+                                                    g_DpCurUnpack != DPU9_UNPACK_BGRX);
+                     BOOLEAN addrChanged = (BOOLEAN)(g_DpLastDirectPa != dstPa || dstPitch != g_DpCurPixPitch || fmtChanged);
+-                    ULONG frameBefore = (g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa))
+-                                      ? MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT) : 0u;
+-                    ULONG ctlFlushBefore = (g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa))
+-                                         ? MmioR32(g_MdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH) : 0u;
++                    ULONG frameBefore = (g_DpMdpVa != NULL && g_DpDispCcVa != NULL && DpGateOpen(g_DpDispCcVa))
++                                      ? MmioR32(g_DpMdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT) : 0u;
++                    ULONG ctlFlushBefore = (g_DpMdpVa != NULL && g_DpDispCcVa != NULL && DpGateOpen(g_DpDispCcVa))
++                                         ? MmioR32(g_DpMdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH) : 0u;
+                     ULONG dpFlushMask = dualLm ? ((1u << 2) | (1u << 18)) : (1u << 2);
+                     if (addrChanged) {
+-                        if (useDb && g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa)) {
++                        if (useDb && g_DpMdpVa != NULL && g_DpDispCcVa != NULL && DpGateOpen(g_DpDispCcVa)) {
+                             g_DpCloneFlipFrame = frameBefore;
+                             g_DpCloneFlipPending = TRUE;
+                         }
+@@ -7840,7 +7872,7 @@ static ULONG DispDpScanoutLocked(VOID)
+                     }
+                     DispDpRecordCommittedFlip(addr, (ULONGLONG)dpPendingId, addrChanged,
+                                               frameBefore, ctlFlushBefore, dpFlushMask,
+-                                              (g_MdpVa != NULL) ? TRUE : FALSE, NULL, TRUE);
++                                              (g_DpMdpVa != NULL) ? TRUE : FALSE, NULL, TRUE);
+                     InterlockedExchange(&g_DpDirectFlipBusy, 0);
+                 }
+                 g_DpScanCount++;
+@@ -7848,7 +7880,7 @@ static ULONG DispDpScanoutLocked(VOID)
+                     volatile ULONG *fb = (volatile ULONG *)dstVa;
+                     ULONG p0 = fb[0];
+                     ULONG pMid = fb[(SIZE_T)(dstH / 2u) * (dstPitch / 4u) + (dstW / 2u)];
+-                    ULONG fcnt = (g_MdpVa != NULL) ? MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT) : 0u;
++                    ULONG fcnt = (g_DpMdpVa != NULL) ? MmioR32(g_DpMdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_FRAME_COUNT) : 0u;
+                     LogPrint("disp: DP staging scanout #%u pa=0x%llx (%ux%u->%ux%u) pid=%llu px=%08x/%08x intf0Frame=%u\n",
+                              g_DpScanCount, dstPa, srcW, srcH, dstW, dstH, (ULONGLONG)dpPendingId, p0, pMid, fcnt);
+                 }
+@@ -8047,7 +8079,6 @@ static const ULONG     g_PipaDsiCbcr[8] = { 0x2004u, 0x2008u, 0x202Cu, 0x2034u,
+ /* pipa 1.0.0.118: then also gate the display engine's own clocks (rotator, LUT, vsync, MDP core).
+  * Registers keep their contents: the power domain stays on.  Nothing may touch MDP registers while
+  * they are off (the config bus clock stays on).  Parameters\\ScreenOffGatesMdpClocks (default 0). */
+-static volatile LONG   g_PipaMdpGated;
+ static const ULONG     g_PipaMdpCbcr[4] = { 0x2014u, 0x201Cu, 0x2024u, 0x200Cu };
+ 
+ static VOID DispPipaMdpClocksOn(VOID)
+@@ -8522,7 +8553,7 @@ NTSTATUS DispSetVisibility(const DXGKARG_SETVIDPNSOURCEVISIBILITY *A)
+                         A740_DP_HW_IO io;
+                         DispDpMakeMdpIo(&io);
+                         DispLockDpFlipPassive();
+-                        ULONG before = MmioR32(g_MdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH);
++                        ULONG before = MmioR32(g_DpMdpVa, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH);
+                         a740_dpu9_dp_flip_dual(&io, (uint32_t)g_DpStagingPa, g_DpStagingPitch,
+                                                g_DpCommitTiming.h_active,
+                                                (int)InterlockedCompareExchange(&g_DpActiveDualLm, 0, 0));
+@@ -10315,7 +10346,7 @@ NTSTATUS DispGetScanLine(DXGKARG_GETSCANLINE *A)
+                   : 1125u;
+         if (InterlockedCompareExchange(&g_DpActive, 0, 0) != 0 &&
+             g_MdpVa != NULL && g_DispCcVa != NULL && IsG116GateOpenQuiet(g_DispCcVa)) {
+-            ULONG curLine = MmioR32(g_MdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_LINE_COUNT);
++            ULONG curLine = MmioR32(g_DpMdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_LINE_COUNT);
+             if (vTot > vAct && curLine < vTot) {
+                 UINT vStart = (g_DpCommitTiming.v_blank > g_DpCommitTiming.v_front_porch)
+                             ? (g_DpCommitTiming.v_blank - g_DpCommitTiming.v_front_porch) : 0u;
+diff --git a/kmd/src/dp.c b/kmd/src/dp.c
+index 9c5f0f4..9afd4f7 100644
+--- a/kmd/src/dp.c
++++ b/kmd/src/dp.c
+@@ -805,6 +805,7 @@ static KMUTEX           g_DpLock;
+ static BOOLEAN          g_DpLockInit = FALSE;
+ static KSPIN_LOCK       g_DpIpcLock;
+ static BOOLEAN          g_DpIpcInit = FALSE;
++BOOLEAN                 g_DpPipaEnabled = FALSE;   /* Parameters\DisplayPort, set by DispStart */
+ static volatile ULONG   g_DpPendingPacked = 0u;
+ static volatile BOOLEAN g_DpHasPending = FALSE;
+ static volatile LONG    g_DpHpdBounceHidden = 0;
+@@ -939,6 +940,75 @@ static BOOLEAN DpGeniI2cWriteReg(volatile UCHAR *Se, UCHAR Addr, UCHAR Reg, UCHA
+     return ((st & 1u) != 0u && (st & 0x7E0Eu) == 0u) ? TRUE : FALSE;
+ }
+ 
++#if PIPA_PORT
++/* Xiaomi Pad 6: PS5169 on QUP2 SE3 (i2c17, GPIO 52/53, enable GPIO 69), FSA4480 on QUP2 SE1 (i2c15, GPIO 44/45).
++ * Nothing is touched while the bus clock is off or the engine does not run the I2C firmware. */
++#define PIPA_GCC_VOTE       0x52010u
++#define PIPA_GCC_VOTE_WRAP2 ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3))
++#define PIPA_TLMM_SOUTH     0x0F500000LL
++
++static VOID DpPipaGpio(ULONG Pin, ULONG Func, ULONG Pull, BOOLEAN Out, BOOLEAN High)
++{   /* SOUTH tile. ctl: pull 1:0, function 5:2, drive 8:6, output enable 9 */
++    PHYSICAL_ADDRESS pa; volatile UCHAR *g; ULONG was;
++    pa.QuadPart = PIPA_TLMM_SOUTH + (LONGLONG)Pin * 0x1000LL;
++    g = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
++    if (g == NULL) return;
++    was = DpRd32(g, 0u);
++    if (Out) DpWr32(g, 4u, High ? 2u : 0u);
++    DpWr32(g, 0u, Pull | (Func << 2) | (Out ? (1u << 9) : 0u));
++    LogPrint("dp: gpio%u ctl %08x -> %08x io %08x\n", Pin, was, DpRd32(g, 0u), DpRd32(g, 4u));
++    MmUnmapIoSpace((PVOID)g, 0x1000u);
++}
++
++static BOOLEAN DpPipaSeOpen(ULONG Se, volatile UCHAR **Out)   /* 1 = FSA4480, 3 = PS5169 */
++{
++    static LONG once[2];
++    PHYSICAL_ADDRESS pa; volatile UCHAR *gcc, *se = NULL; ULONG cb = 0x80000000u, t;
++    pa.QuadPart = 0x00100000LL;
++    gcc = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x60000u, PAGE_READWRITE | PAGE_NOCACHE);
++    if (gcc == NULL) return FALSE;
++    DpWr32(gcc, PIPA_GCC_VOTE, DpRd32(gcc, PIPA_GCC_VOTE) | PIPA_GCC_VOTE_WRAP2 | (1u << (4u + Se)));
++    for (t = 0; t < 200u; t++) {
++        cb = DpRd32(gcc, Se == 1u ? 0x1E13Cu : 0x1E39Cu);
++        if ((cb & 0x80000000u) == 0u) break;
++        KeStallExecutionProcessor(10u);
++    }
++    MmUnmapIoSpace((PVOID)gcc, 0x60000u);
++    if ((cb & 0x80000000u) != 0u) { LogPrint("dp: i2c se%u clock off (%08x)\n", Se, cb); return FALSE; }
++    if (InterlockedExchange(&once[Se == 3u], 1) == 0) {
++        if (Se == 3u) {
++            DpPipaGpio(52u, 1u, 3u, FALSE, FALSE); DpPipaGpio(53u, 1u, 3u, FALSE, FALSE);
++            DpPipaGpio(69u, 0u, 3u, TRUE, TRUE);
++            KeStallExecutionProcessor(2000u);
++        }
++    }
++    pa.QuadPart = 0x00880000LL + (LONGLONG)Se * 0x4000LL;
++    se = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x4000u, PAGE_READWRITE | PAGE_NOCACHE);
++    if (se == NULL) return FALSE;
++    if (((DpRd32(se, 0x68u) >> 8) & 0xFFu) != 3u) {
++        LogPrint("dp: i2c se%u firmware %08x if %08x, not I2C\n", Se, DpRd32(se, 0x68u), DpRd32(se, 0x64u));
++        MmUnmapIoSpace((PVOID)se, 0x4000u);
++        return FALSE;
++    }
++    *Out = se;
++    return TRUE;
++}
++
++/* FSA4480: the first access after a while can fail on this tablet (seen by the Linux port too) */
++static BOOLEAN DpPipaFsa(BOOLEAN Write, UCHAR Reg, UCHAR *Val)
++{
++    volatile UCHAR *se = NULL; BOOLEAN ok = FALSE; ULONG t;
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !DpPipaSeOpen(1u, &se)) return FALSE;
++    for (t = 0; t < 5u && !ok; t++)
++        ok = Write ? DpGeniI2cWriteReg(se, SHENG_FSA4480_I2C_ADDR, Reg, *Val) : DpGeniI2cReadReg(se, SHENG_FSA4480_I2C_ADDR, Reg, Val);
++    MmUnmapIoSpace((PVOID)se, 0x4000u);
++    return ok;
++}
++#define DispI2cHub2ReadReg(a, r, v)  DpPipaFsa(FALSE, (UCHAR)(r), (v))
++static BOOLEAN DpPipaFsaWrite(UCHAR Reg, UCHAR Val) { return DpPipaFsa(TRUE, Reg, &Val); }
++#define DispI2cHub2WriteReg(a, r, v) DpPipaFsaWrite((UCHAR)(r), (UCHAR)(v))
++#endif
++
+ typedef struct _DP_KERNEL_IO_CTX {
+     volatile UCHAR *DpVa;
+     volatile UCHAR *QmpVa;
+@@ -960,6 +1030,12 @@ static BOOLEAN DpKernelEnsureQup1Se0(DP_KERNEL_IO_CTX *k)
+     if (k->Se0ClockLive && k->Se0Va != NULL) {
+         return TRUE;
+     }
++#if PIPA_PORT
++    UNREFERENCED_PARAMETER(pa); UNREFERENCED_PARAMETER(se0Cbcr); UNREFERENCED_PARAMETER(kQup1Se0Votes);
++    if (!DpPipaSeOpen(3u, &k->Se0Va)) return FALSE;
++    k->Se0ClockLive = TRUE;
++    return TRUE;
++#else
+     if (k->GccVa == NULL) {
+         pa.QuadPart = 0x00100000LL;
+         k->GccVa = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x60000u, PAGE_READWRITE | PAGE_NOCACHE);
+@@ -986,6 +1062,7 @@ static BOOLEAN DpKernelEnsureQup1Se0(DP_KERNEL_IO_CTX *k)
+     }
+     k->Se0ClockLive = TRUE;
+     return TRUE;
++#endif
+ }
+ 
+ static uint32_t DpKernelRd32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off)
+@@ -1187,10 +1264,22 @@ static BOOLEAN DpEnsureQmpGccClocks(DP_KERNEL_IO_CTX *k)
+         if (k->GccVa == NULL) return FALSE;
+     }
+ 
++#if PIPA_PORT
++#define DP_GCC_PHY_AUX     0xF054u
++#define DP_GCC_PHY_COM_AUX 0xF058u
++#define DP_GCC_PHY_PIPE    0xF05Cu
++#define DP_GCC_USB_MASTER  0xF010u
++    ULONG gdscr  = 0x80000000u;                /* SM8250: the PHY has no power domain of its own */
++#else
++#define DP_GCC_PHY_AUX     0x39060u
++#define DP_GCC_PHY_COM_AUX 0x39064u
++#define DP_GCC_PHY_PIPE    0x39068u
++#define DP_GCC_USB_MASTER  0x39018u
+     ULONG gdscr  = DpRd32(k->GccVa, 0x50018u); /* GCC USB3_PHY_GDSC */
+-    ULONG aux    = DpRd32(k->GccVa, 0x39060u); /* GCC_USB3_PRIM_PHY_AUX_CBCR */
+-    ULONG comAux = DpRd32(k->GccVa, 0x39064u); /* GCC_USB3_PRIM_PHY_COM_AUX_CBCR */
+-    ULONG pipe   = DpRd32(k->GccVa, 0x39068u); /* GCC_USB3_PRIM_PHY_PIPE_CBCR */
++#endif
++    ULONG aux    = DpRd32(k->GccVa, DP_GCC_PHY_AUX);
++    ULONG comAux = DpRd32(k->GccVa, DP_GCC_PHY_COM_AUX);
++    ULONG pipe   = DpRd32(k->GccVa, DP_GCC_PHY_PIPE);
+ 
+     if ((gdscr & 0x80000000u) == 0u) {
+         DpWr32(k->GccVa, 0x50018u, gdscr & ~1u);
+@@ -1201,17 +1290,17 @@ static BOOLEAN DpEnsureQmpGccClocks(DP_KERNEL_IO_CTX *k)
+         }
+     }
+     if ((aux & 0x80000000u) != 0u) {
+-        DpWr32(k->GccVa, 0x39060u, aux | 1u);
++        DpWr32(k->GccVa, DP_GCC_PHY_AUX, aux | 1u);
+         for (ULONG t = 0; t < 200u; t++) {
+-            aux = DpRd32(k->GccVa, 0x39060u);
++            aux = DpRd32(k->GccVa, DP_GCC_PHY_AUX);
+             if ((aux & 0x80000000u) == 0u) break;
+             KeStallExecutionProcessor(10u);
+         }
+     }
+     if ((comAux & 0x80000000u) != 0u) {
+-        DpWr32(k->GccVa, 0x39064u, comAux | 1u);
++        DpWr32(k->GccVa, DP_GCC_PHY_COM_AUX, comAux | 1u);
+         for (ULONG t = 0; t < 200u; t++) {
+-            comAux = DpRd32(k->GccVa, 0x39064u);
++            comAux = DpRd32(k->GccVa, DP_GCC_PHY_COM_AUX);
+             if ((comAux & 0x80000000u) == 0u) break;
+             KeStallExecutionProcessor(10u);
+         }
+@@ -1251,7 +1340,7 @@ static BOOLEAN DpDetectUsbDeviceAttached(DP_KERNEL_IO_CTX *k)
+         return FALSE;
+     }
+ 
+-    mstr = DpRd32(k->GccVa, 0x39018u); /* GCC_USB30_PRIM_MASTER_CBCR */
++    mstr = DpRd32(k->GccVa, DP_GCC_USB_MASTER); /* GCC_USB30_PRIM_MASTER_CBCR */
+     if ((mstr & 0x80000001u) != 0x00000001u) {
+         LogPrint("dp: DWC3 USB check mstr=%08x (clock off -> pure DP ok)\n", mstr);
+         return FALSE;
+@@ -1674,6 +1763,10 @@ VOID DpInitAndProbe(VOID)
+         KeClearEvent(&g_DpStopEvent);
+     }
+ 
++#if PIPA_PORT
++    if (!g_DpPipaEnabled) { LogPrint("dp: off (Parameters\\DisplayPort is 0)\n"); return; }
++    UNREFERENCED_PARAMETER(pa); UNREFERENCED_PARAMETER(gcc); UNREFERENCED_PARAMETER(se0); UNREFERENCED_PARAMETER(cc); UNREFERENCED_PARAMETER(dp);
++#else
+     /* 1. Probe Parade PS5169 Type-C DP Alt-Mode Retimer on QUP1 SE0 (0x00A80000) @ 0x28 */
+     pa.QuadPart = 0x00100000LL;
+     gcc = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x60000u, PAGE_READWRITE | PAGE_NOCACHE);
+@@ -1746,6 +1839,8 @@ VOID DpInitAndProbe(VOID)
+         MmUnmapIoSpace((PVOID)cc, 0x10000u);
+     }
+ 
++#endif
++
+     /* 3. Start dedicated PASSIVE_LEVEL Alt-Mode worker thread */
+     if (g_DpWorkerThread == NULL) {
+         HANDLE th = NULL;
+diff --git a/kmd/src/dp.h b/kmd/src/dp.h
+index 64776b0..96dcc5a 100644
+--- a/kmd/src/dp.h
++++ b/kmd/src/dp.h
+@@ -533,6 +533,7 @@ uint32_t a740_dp_audio_safe_to_exit_level(uint8_t lanes);
+ 
+ #ifdef _KERNEL_MODE
+ /* Kernel hardware probe, Alt-Mode IPC & lifecycle hooks called by disp.c */
++extern BOOLEAN g_DpPipaEnabled;
+ VOID DpInitAndProbe(VOID);
+ VOID DpStop(VOID);
+ BOOLEAN DpIsConnected(VOID);
+diff --git a/kmd/src/dp_hw_core.c b/kmd/src/dp_hw_core.c
+index e84c17c..6750b39 100644
+--- a/kmd/src/dp_hw_core.c
++++ b/kmd/src/dp_hw_core.c
+@@ -21,6 +21,9 @@
+  * Portable Freestanding Helpers & 32.32 Fixed-Point Math (matching drm_fixed.h)
+  * ========================================================================== */
+ 
++/* Pad 6: the stock device tree caps the link clock at 540 MHz (HBR2) */
++uint8_t a740_dp_rate_cap = PIPA_PORT ? DP_LINK_RATE_HBR2 : DP_LINK_RATE_HBR3;
++
+ static void dp_zero_mem(void *ptr, size_t n)
+ {
+     uint8_t *p = (uint8_t *)ptr;
+@@ -806,6 +809,64 @@ typedef struct _QMP_REG_VAL {
+     uint8_t  val;
+ } QMP_REG_VAL;
+ 
++#if PIPA_PORT
++/* values from Linux qmp_v4_dp_* (sm8250_usb3dpphy_cfg); register names keep the v6 prefix, see dp_sm8250.h */
++static const QMP_REG_VAL kQmpV6DpSerdesTbl[] = {
++    { QSERDES_V6_COM_SVS_MODE_CLK_SEL,         0x05U },
++    { QSERDES_V6_COM_SYSCLK_EN_SEL,            0x3BU },
++    { QSERDES_V6_COM_SYS_CLK_CTRL,             0x02U },
++    { QSERDES_V6_COM_CLK_ENABLE1,              0x0CU },
++    { QSERDES_V6_COM_SYSCLK_BUF_ENABLE,        0x06U },
++    { QSERDES_V6_COM_CLK_SELECT,               0x30U },
++    { QSERDES_V6_COM_PLL_IVCO,                 0x0FU },
++    { QSERDES_V6_COM_PLL_CCTRL_MODE0,          0x36U },
++    { QSERDES_V6_COM_PLL_RCTRL_MODE0,          0x16U },
++    { QSERDES_V6_COM_CP_CTRL_MODE0,            0x06U },
++    { QSERDES_V6_COM_CMN_CONFIG_1,             0x02U },
++    { QSERDES_V6_COM_INTEGLOOP_GAIN0_MODE0,    0x3FU },
++    { QSERDES_V6_COM_INTEGLOOP_GAIN1_MODE0,    0x00U },
++    { QSERDES_V6_COM_VCO_TUNE_MAP,             0x00U },
++    { QSERDES_V6_COM_DIV_FRAC_START1_MODE0,    0x00U },
++    { QSERDES_V6_COM_BG_TIMER,                 0x0AU },
++    { QSERDES_V6_COM_PLL_CORE_CLK_DIV_MODE0,   0x0AU },
++    { QSERDES_V6_COM_VCO_TUNE_CTRL,            0x00U },
++    { QSERDES_V6_COM_PLL_BIAS_EN_CLK_BUFLR_EN, 0x17U },
++    { QSERDES_V6_COM_CORE_CLK_EN,              0x1FU },
++};
++static const QMP_REG_VAL kQmpV6DpTxTbl[] = {
++    { QSERDES_V6_TX_VMODE_CTRL1,               0x40U },
++    { QSERDES_V6_TX_PRE_STALL_LDO_BOOST_EN,    0x30U },
++    { QSERDES_V6_TX_INTERFACE_SELECT,          0x3BU },
++    { QSERDES_V6_TX_CLKBUF_ENABLE,             0x0FU },
++    { QSERDES_V6_TX_RESET_TSYNC_EN,            0x03U },
++    { QSERDES_V6_TX_TRAN_DRVR_EMP_EN,          0x0FU },
++    { QSERDES_V6_TX_PARRATE_REC_DET_IDLE_EN,   0x00U },
++    { QSERDES_V6_TX_TX_INTERFACE_MODE,         0x00U },
++    { QSERDES_V6_TX_RES_CODE_LANE_OFFSET_TX,   0x11U },
++    { QSERDES_V6_TX_RES_CODE_LANE_OFFSET_RX,   0x11U },
++    { QSERDES_V6_TX_TX_BAND,                   0x04U },
++    { QSERDES_V6_TX_TX_POL_INV,                0x0AU },
++    { QSERDES_V6_TX_TX_DRV_LVL,                0x2AU },
++    { QSERDES_V6_TX_TX_EMP_POST1_LVL,          0x20U },
++};
++#define PIPA_PLL_RATE(name, hsclk, dec, f2, f3, c1, c2, en) static const QMP_REG_VAL name[] = { \
++    { QSERDES_V6_COM_HSCLK_SEL_1, hsclk }, { QSERDES_V6_COM_DEC_START_MODE0, dec }, \
++    { QSERDES_V6_COM_DIV_FRAC_START2_MODE0, f2 }, { QSERDES_V6_COM_DIV_FRAC_START3_MODE0, f3 }, \
++    { QSERDES_V6_COM_LOCK_CMP1_MODE0, c1 }, { QSERDES_V6_COM_LOCK_CMP2_MODE0, c2 }, { QSERDES_V6_COM_LOCK_CMP_EN, en } }
++PIPA_PLL_RATE(kQmpV6DpSerdesRbr,  0x05U, 0x69U, 0x80U, 0x07U, 0x6FU, 0x08U, 0x04U);
++PIPA_PLL_RATE(kQmpV6DpSerdesHbr,  0x03U, 0x69U, 0x80U, 0x07U, 0x0FU, 0x0EU, 0x08U);
++PIPA_PLL_RATE(kQmpV6DpSerdesHbr2, 0x01U, 0x8CU, 0x00U, 0x0AU, 0x1FU, 0x1CU, 0x08U);
++PIPA_PLL_RATE(kQmpV6DpSerdesHbr3, 0x00U, 0x69U, 0x80U, 0x07U, 0x2FU, 0x2AU, 0x08U);
++/* qmp_dp_v3_* swing and pre-emphasis */
++static const uint8_t kQmpDpV5SwingHbrRbr[4][4] = {
++    { 0x08U, 0x0FU, 0x16U, 0x1FU }, { 0x11U, 0x1EU, 0x1FU, 0xFFU }, { 0x19U, 0x1FU, 0xFFU, 0xFFU }, { 0x1FU, 0xFFU, 0xFFU, 0xFFU } };
++static const uint8_t kQmpDpV6PreEmphHbrRbr[4][4] = {
++    { 0x00U, 0x0CU, 0x14U, 0x19U }, { 0x00U, 0x0BU, 0x12U, 0xFFU }, { 0x00U, 0x0BU, 0xFFU, 0xFFU }, { 0x04U, 0xFFU, 0xFFU, 0xFFU } };
++static const uint8_t kQmpDpV5SwingHbr3Hbr2[4][4] = {
++    { 0x02U, 0x12U, 0x16U, 0x1AU }, { 0x09U, 0x19U, 0x1FU, 0xFFU }, { 0x10U, 0x1FU, 0xFFU, 0xFFU }, { 0x1FU, 0xFFU, 0xFFU, 0xFFU } };
++static const uint8_t kQmpDpV5PreEmphHbr3Hbr2[4][4] = {
++    { 0x00U, 0x0CU, 0x15U, 0x1AU }, { 0x02U, 0x0EU, 0x16U, 0xFFU }, { 0x02U, 0x11U, 0xFFU, 0xFFU }, { 0x04U, 0xFFU, 0xFFU, 0xFFU } };
++#else
+ /* Exact verbatim from Linux phy-qcom-qmp-combo.c qmp_v6_dp_serdes_tbl[] */
+ static const QMP_REG_VAL kQmpV6DpSerdesTbl[] = {
+     { QSERDES_V6_COM_SVS_MODE_CLK_SEL,         0x15U },
+@@ -922,6 +983,7 @@ static const uint8_t kQmpDpV5PreEmphHbr3Hbr2[4][4] = {
+     { 0x22U, 0x31U, 0xFFU, 0xFFU },
+     { 0x24U, 0xFFU, 0xFFU, 0xFFU }
+ };
++#endif
+ 
+ static void qmp_write_tbl(const A740_DP_HW_IO *io, uint32_t base,
+                           const QMP_REG_VAL *tbl, size_t count)
+@@ -1239,12 +1301,14 @@ static int dispcc_cbcr_enable(const A740_DP_HW_IO *io, uint32_t cbcr)
+     return hw_poll_mask(io, A740_DP_MMIO_DISPCC, cbcr, 0x80000000U, 0x00000000U, 10U, 5000U);
+ }
+ 
++#if !PIPA_PORT
+ static void dispcc_cbcr_disable(const A740_DP_HW_IO *io, uint32_t cbcr)
+ {
+     uint32_t v = hw_rd32(io, A740_DP_MMIO_DISPCC, cbcr);
+     hw_wr32(io, A740_DP_MMIO_DISPCC, cbcr, v & ~0x01U);
+ }
+ 
++#endif
+ static void dispcc_cbcr_disable_wait(const A740_DP_HW_IO *io, uint32_t cbcr)
+ {
+     uint32_t v = hw_rd32(io, A740_DP_MMIO_DISPCC, cbcr);
+@@ -1356,7 +1420,9 @@ void a740_dispcc_disable_dp_clks(const A740_DP_HW_IO *io, uint8_t disable_aux)
+     hw_wr32(io, A740_DP_MMIO_DISPCC, DISP_CC_MDSS_DPTX0_PIXEL0_RCGR + 0x04U, 0U);
+     (void)dispcc_rcg_update(io, DISP_CC_MDSS_DPTX0_PIXEL0_RCGR);
+ 
++#if !PIPA_PORT
+     dispcc_cbcr_disable(io, DISP_CC_MDSS_DPTX0_CRYPTO_CBCR);
++#endif
+     dispcc_cbcr_disable_wait(io, DISP_CC_MDSS_DPTX0_LINK_INTF_CBCR);
+     dispcc_cbcr_disable_wait(io, DISP_CC_MDSS_DPTX0_LINK_CBCR);
+     /* Park shared LINK_RCGR safely onto BI_TCXO (src_sel=0) BEFORE QMP DP PHY PLL powers off */
+@@ -1899,6 +1965,8 @@ int a740_dp_ctrl_train_link(const A740_DP_HW_IO *io, A740_DP_STATE *st, uint8_t
+         }
+     }
+ 
++    if (st->caps.max_link_rate > a740_dp_rate_cap) st->caps.max_link_rate = a740_dp_rate_cap;
++
+     max_lanes = (st->caps.max_lane_count < max_pin_lanes) ? st->caps.max_lane_count : max_pin_lanes;
+     rate = st->caps.max_link_rate;
+     lanes = max_lanes;
+@@ -2222,8 +2290,8 @@ static void dpu9_dp_setup_sspp(const A740_DP_HW_IO *io, uint32_t sspp_off,
+     hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_VIG_CSC10_OP_MODE, 0U);
+ 
+     /* SM8550 linear QoS LUT + CDP preload (dpu_9_0_sm8550.h sm8550_perf_data + sc7180_qos_linear) */
+-    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_DANGER_LUT, 0x0003FFFFU);
+-    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SAFE_LUT, 0x0000FE00U);
++    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_DANGER_LUT, PIPA_PORT ? 0x0000000FU : 0x0003FFFFU);
++    hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_SAFE_LUT, PIPA_PORT ? 0x0000FFF0U : 0x0000FE00U);
+     hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_CREQ_LUT_0, 0x22335777U);
+     hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_CREQ_LUT_1, 0x00112222U);
+     hw_wr32(io, A740_DP_MMIO_MDP, sspp_off + DPU9_SSPP_QOS_CTRL, 0x00000001U);
+@@ -2270,9 +2338,13 @@ int a740_dpu9_dp_setup_pipeline(const A740_DP_HW_IO *io, const A740_DP_TIMING *t
+                : 0U;
+ 
+     /* 1. MDP TOP: select INTF_0 = INTF_DP (0x0A) preserving INTF_1/INTF_2 (bits [31:8]) */
++#if PIPA_PORT
++    (void)intf_sel;          /* DPU 6: INTF_0 is wired to DP, CTL_INTF_ACTIVE selects it; leave the panel's setting alone */
++#else
+     intf_sel = hw_rd32(io, A740_DP_MMIO_MDP, DPU9_MDP_DISP_INTF_SEL);
+     intf_sel = (intf_sel & ~0xFFU) | 0x0AU;
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_MDP_DISP_INTF_SEL, intf_sel);
++#endif
+ 
+     /* Route DP PHY0 <-> INTF_0 (MDP_DP_PHY_INTF_SEL: INTF0=1, PHY0=1) */
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_MDP_DP_PHY_INTF_SEL, (1U << 0) | (1U << 6));
+@@ -2346,12 +2418,12 @@ int a740_dpu9_dp_setup_pipeline(const A740_DP_HW_IO *io, const A740_DP_TIMING *t
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_ACTIVE_DATA_HCTL, 0U);
+ 
+     /* 4. CTL_2 (0x17000): stage VIG2@LM2 (+ VIG3@LM3 + MERGE_3D_1 when dual_lm), bind INTF_0, flush & start */
+-    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_TOP, (0xFU << 28)); /* video mode, group 0xf */
++    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_TOP, PIPA_PORT ? 0U : (0xFU << 28)); /* video mode, group 0xf */
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_INTF_ACTIVE, (1U << 0)); /* INTF_0 */
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_INTF_MASTER, (1U << 0)); /* INTF_0 */
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_MERGE_3D_ACTIVE,
+             dual_lm ? (1U << 1) : 0U); /* MERGE_3D_1 */
+-    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_FETCH_PIPE_ACTIVE,
++    if (!PIPA_PORT) hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_FETCH_PIPE_ACTIVE,
+             dual_lm ? ((1U << 18) | (1U << 19)) : (1U << 18)); /* VIG2 [+ VIG3] */
+ 
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_LM2,
+@@ -2359,27 +2431,27 @@ int a740_dpu9_dp_setup_pipeline(const A740_DP_HW_IO *io, const A740_DP_TIMING *t
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_EXT_LM2, 0U);
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_EXT2_LM2, 0U);
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_EXT3_LM2, 0U);
+-    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_EXT4_LM2, 0U);
++    if (!PIPA_PORT) hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_EXT4_LM2, 0U);
+ 
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_LM3,
+             dual_lm ? ((1U << 24) | (1U << 26)) : 0U); /* BORDER_OUT | VIG3@Stage0 */
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_EXT_LM3, 0U);
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_EXT2_LM3, 0U);
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_EXT3_LM3, 0U);
+-    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_EXT4_LM3, 0U);
++    if (!PIPA_PORT) hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_EXT4_LM3, 0U);
+ 
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_INTF_FLUSH, (1U << 0));
+-    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_PERIPH_FLUSH, (1U << 0));
++    if (!PIPA_PORT) hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_PERIPH_FLUSH, (1U << 0));
+     if (dual_lm) {
+         hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_MERGE_3D_FLUSH, (1U << 1));
+         /* Flush: VIG2(2) | VIG3(18) | LM2(8) | LM3(9) | CTL(17) | MERGE_3D(23) | PERIPH(30) | INTF(31) */
+         hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH,
+                 (1U << 2) | (1U << 18) | (1U << 8) | (1U << 9) |
+-                (1U << 17) | (1U << 23) | (1U << 30) | (1U << 31));
++                (1U << 17) | (1U << 23) | (PIPA_PORT ? 0U : (1U << 30)) | (1U << 31));
+     } else {
+         /* Flush: VIG2(2) | LM2(8) | CTL(17) | PERIPH(30) | INTF(31) */
+         hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_FLUSH,
+-                (1U << 2) | (1U << 8) | (1U << 17) | (1U << 30) | (1U << 31));
++                (1U << 2) | (1U << 8) | (1U << 17) | (PIPA_PORT ? 0U : (1U << 30)) | (1U << 31));
+     }
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_INTF0_OFFSET + DPU9_INTF_TIMING_ENGINE_EN, 1U);
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_START, 1U);
+@@ -2567,7 +2639,7 @@ void a740_dpu9_dp_disable(const A740_DP_HW_IO *io)
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_LM2, 0U);
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_LM3, 0U);
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_MERGE_3D_ACTIVE, 0U);
+-    hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_FETCH_PIPE_ACTIVE, 0U);
++    if (!PIPA_PORT) hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_FETCH_PIPE_ACTIVE, 0U);
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_INTF_ACTIVE, 0U);
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_CTL2_OFFSET + DPU9_CTL_INTF_MASTER, 0U);
+     hw_wr32(io, A740_DP_MMIO_MDP, DPU9_MERGE_3D_1_OFFSET + DPU9_MERGE_3D_MODE, 0U);
+diff --git a/kmd/src/dp_hw_core.h b/kmd/src/dp_hw_core.h
+index 1fb3ac6..ec49a00 100644
+--- a/kmd/src/dp_hw_core.h
++++ b/kmd/src/dp_hw_core.h
+@@ -14,6 +14,9 @@
+ 
+ #include <stdint.h>
+ #include <stddef.h>
++#ifndef PIPA_PORT
++#define PIPA_PORT 1      /* same value as adreno740.h; the host tests build with it too */
++#endif
+ #include "dp.h"
+ #include "disp_ubwc.h"
+ 
+@@ -242,6 +245,10 @@
+ #define DPU9_FMT_XRGB8888                       0x000236FFU
+ #define DPU9_UNPACK_BGRX                        0x03020001U
+ 
++#if PIPA_PORT
++#include "dp_sm8250.h"
++#endif
++
+ typedef enum _A740_DP_MMIO_REGION {
+     A740_DP_MMIO_DP     = 0,
+     A740_DP_MMIO_QMP    = 1,
+@@ -276,6 +283,8 @@ typedef struct _A740_DP_MND_RESULT {
+     uint32_t cfg;   /* CFG_RCGR value */
+ } A740_DP_MND_RESULT;
+ 
++extern uint8_t a740_dp_rate_cap;      /* highest DPCD link rate code to use */
++
+ /* Pure math helpers */
+ void a740_dp_rational_best_approx(uint64_t given_num, uint64_t given_den,
+                                   uint32_t max_num, uint32_t max_den,
+diff --git a/kmd/src/dp_sm8250.h b/kmd/src/dp_sm8250.h
+new file mode 100644
+index 0000000..7e03b79
+--- /dev/null
++++ b/kmd/src/dp_sm8250.h
+@@ -0,0 +1,118 @@
++/* dp_sm8250.h - register map differences for DisplayPort on SM8250 (Xiaomi Pad 6).
++ * Same driver logic as dp_hw_core.c; the PHY is QMP combo v4, the display engine DPU 6.0, the clocks dispcc-sm8250.
++ * Offsets from Linux: phy-qcom-qmp-qserdes-com-v4.h, -txrx-v4.h, -dp-phy-v4.h, dispcc-sm8250.c, dpu_6_0_sm8250.h, gcc-sm8250.c */
++#pragma once
++
++/* PLL block */
++#undef QSERDES_V6_COM_HSCLK_SEL_1
++#undef QSERDES_V6_COM_CP_CTRL_MODE0
++#undef QSERDES_V6_COM_PLL_RCTRL_MODE0
++#undef QSERDES_V6_COM_PLL_CCTRL_MODE0
++#undef QSERDES_V6_COM_PLL_CORE_CLK_DIV_MODE0
++#undef QSERDES_V6_COM_LOCK_CMP1_MODE0
++#undef QSERDES_V6_COM_LOCK_CMP2_MODE0
++#undef QSERDES_V6_COM_DEC_START_MODE0
++#undef QSERDES_V6_COM_DIV_FRAC_START1_MODE0
++#undef QSERDES_V6_COM_DIV_FRAC_START2_MODE0
++#undef QSERDES_V6_COM_DIV_FRAC_START3_MODE0
++#undef QSERDES_V6_COM_INTEGLOOP_GAIN0_MODE0
++#undef QSERDES_V6_COM_INTEGLOOP_GAIN1_MODE0
++#undef QSERDES_V6_COM_BG_TIMER
++#undef QSERDES_V6_COM_PLL_BIAS_EN_CLK_BUFLR_EN
++#undef QSERDES_V6_COM_CLK_ENABLE1
++#undef QSERDES_V6_COM_SYS_CLK_CTRL
++#undef QSERDES_V6_COM_SYSCLK_BUF_ENABLE
++#undef QSERDES_V6_COM_PLL_IVCO
++#undef QSERDES_V6_COM_SYSCLK_EN_SEL
++#undef QSERDES_V6_COM_RESETSM_CNTRL
++#undef QSERDES_V6_COM_LOCK_CMP_EN
++#undef QSERDES_V6_COM_VCO_TUNE_CTRL
++#undef QSERDES_V6_COM_VCO_TUNE_MAP
++#undef QSERDES_V6_COM_CLK_SELECT
++#undef QSERDES_V6_COM_CORE_CLK_EN
++#undef QSERDES_V6_COM_CMN_CONFIG_1
++#undef QSERDES_V6_COM_SVS_MODE_CLK_SEL
++#undef QSERDES_V6_COM_CMN_STATUS
++#undef QSERDES_V6_COM_C_READY_STATUS
++#undef QSERDES_V6_COM_BIN_VCOCAL_CMP_CODE1_M0       /* not programmed for DP on v4 */
++#undef QSERDES_V6_COM_BIN_VCOCAL_CMP_CODE2_M0
++#define QSERDES_V6_COM_BG_TIMER                 0x00CU
++#define QSERDES_V6_COM_PLL_BIAS_EN_CLK_BUFLR_EN 0x044U
++#define QSERDES_V6_COM_CLK_ENABLE1              0x048U
++#define QSERDES_V6_COM_SYS_CLK_CTRL             0x04CU
++#define QSERDES_V6_COM_SYSCLK_BUF_ENABLE        0x050U
++#define QSERDES_V6_COM_PLL_IVCO                 0x058U
++#define QSERDES_V6_COM_CP_CTRL_MODE0            0x074U
++#define QSERDES_V6_COM_PLL_RCTRL_MODE0          0x07CU
++#define QSERDES_V6_COM_PLL_CCTRL_MODE0          0x084U
++#define QSERDES_V6_COM_SYSCLK_EN_SEL            0x094U
++#define QSERDES_V6_COM_RESETSM_CNTRL            0x09CU
++#define QSERDES_V6_COM_LOCK_CMP_EN              0x0A4U
++#define QSERDES_V6_COM_LOCK_CMP1_MODE0          0x0ACU
++#define QSERDES_V6_COM_LOCK_CMP2_MODE0          0x0B0U
++#define QSERDES_V6_COM_DEC_START_MODE0          0x0BCU
++#define QSERDES_V6_COM_DIV_FRAC_START1_MODE0    0x0CCU
++#define QSERDES_V6_COM_DIV_FRAC_START2_MODE0    0x0D0U
++#define QSERDES_V6_COM_DIV_FRAC_START3_MODE0    0x0D4U
++#define QSERDES_V6_COM_INTEGLOOP_GAIN0_MODE0    0x0ECU
++#define QSERDES_V6_COM_INTEGLOOP_GAIN1_MODE0    0x0F0U
++#define QSERDES_V6_COM_VCO_TUNE_CTRL            0x108U
++#define QSERDES_V6_COM_VCO_TUNE_MAP             0x10CU
++#define QSERDES_V6_COM_CMN_STATUS               0x140U
++#define QSERDES_V6_COM_CLK_SELECT               0x154U
++#define QSERDES_V6_COM_HSCLK_SEL_1              0x158U
++#define QSERDES_V6_COM_PLL_CORE_CLK_DIV_MODE0   0x168U
++#define QSERDES_V6_COM_CORE_CLK_EN              0x174U
++#define QSERDES_V6_COM_C_READY_STATUS           0x178U
++#define QSERDES_V6_COM_CMN_CONFIG_1             0x17CU
++#define QSERDES_V6_COM_SVS_MODE_CLK_SEL         0x184U
++/* lane drivers: only these three moved */
++#undef QSERDES_V6_TX_TRAN_DRVR_EMP_EN
++#undef QSERDES_V6_TX_TX_INTERFACE_MODE
++#undef QSERDES_V6_TX_VMODE_CTRL1
++#define QSERDES_V6_TX_TRAN_DRVR_EMP_EN          0x0B8U
++#define QSERDES_V6_TX_TX_INTERFACE_MODE         0x0BCU
++#define QSERDES_V6_TX_VMODE_CTRL1               0x0E8U
++/* DP PHY */
++#undef QSERDES_V6_DP_PHY_AUX_INT_STATUS
++#undef QSERDES_V6_DP_PHY_STATUS
++#define QSERDES_V6_DP_PHY_AUX_INT_STATUS        0x0D8U
++#define QSERDES_V6_DP_PHY_STATUS                0x0DCU
++
++/* display clocks */
++#undef DISP_CC_MDSS_CORE_GDSCR
++#undef DISP_CC_MDSS_AHB_CBCR
++#undef DISP_CC_MDSS_DPTX0_LINK_CBCR
++#undef DISP_CC_MDSS_DPTX0_USB_ROUTER_CBCR
++#undef DISP_CC_MDSS_DPTX0_LINK_INTF_CBCR
++#undef DISP_CC_MDSS_DPTX0_CRYPTO_CBCR
++#undef DISP_CC_MDSS_DPTX0_PIXEL0_CBCR
++#undef DISP_CC_MDSS_DPTX0_PIXEL1_CBCR
++#undef DISP_CC_MDSS_DPTX0_AUX_CBCR
++#undef DISP_CC_MDSS_DPTX0_LINK_RCGR
++#undef DISP_CC_MDSS_DPTX0_LINK_DIV
++#undef DISP_CC_MDSS_DPTX0_PIXEL0_RCGR
++#undef DISP_CC_MDSS_DPTX0_AUX_RCGR
++#define DISP_CC_MDSS_CORE_GDSCR                 0x3000U
++#define DISP_CC_MDSS_AHB_CBCR                   0x2080U
++#define DISP_CC_MDSS_DPTX0_LINK_CBCR            0x2040U
++#define DISP_CC_MDSS_DPTX0_LINK_INTF_CBCR       0x2044U
++#define DISP_CC_MDSS_DPTX0_PIXEL0_CBCR          0x204CU
++#define DISP_CC_MDSS_DPTX0_PIXEL1_CBCR          0x2050U
++#define DISP_CC_MDSS_DPTX0_AUX_CBCR             0x2054U
++#define DISP_CC_MDSS_DPTX0_LINK_RCGR            0x2178U
++#define DISP_CC_MDSS_DPTX0_LINK_DIV             0x2190U
++#define DISP_CC_MDSS_DPTX0_PIXEL0_RCGR          0x21ACU
++#define DISP_CC_MDSS_DPTX0_AUX_RCGR             0x21DCU
++
++/* DPU 6.0 blocks (from 0x0AE01000) */
++#undef DPU9_CTL2_OFFSET
++#undef DPU9_INTF0_OFFSET
++#undef DPU9_MERGE_3D_1_OFFSET
++#undef DPU9_PP2_OFFSET
++#undef DPU9_PP3_OFFSET
++#define DPU9_CTL2_OFFSET                        0x01400U
++#define DPU9_INTF0_OFFSET                       0x6A000U
++#define DPU9_MERGE_3D_1_OFFSET                  0x83100U
++#define DPU9_PP2_OFFSET                         0x71000U
++#define DPU9_PP3_OFFSET                         0x71800U
+diff --git a/kmd/tests/test_dp_linux1to1_host.c b/kmd/tests/test_dp_linux1to1_host.c
+index 02274f2..f26ff00 100644
+--- a/kmd/tests/test_dp_linux1to1_host.c
++++ b/kmd/tests/test_dp_linux1to1_host.c
+@@ -30,7 +30,7 @@
+ #define MOCK_DISPCC_SIZE   0x10000U
+ #define MOCK_QMP_SIZE      0x4000U
+ #define MOCK_DP_SIZE       0x2000U
+-#define MOCK_MDP_SIZE      0x80000U
++#define MOCK_MDP_SIZE      0x90000U
+ 
+ typedef struct MOCK_I2C_OP {
+     uint8_t  addr;
+@@ -356,7 +356,11 @@ static void mock_wr32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off, uint32_t
+             off == DISP_CC_MDSS_DPTX0_PIXEL0_RCGR) {
+             hw->dispcc[off / 4U] = val & ~0x00000001U; /* CMD_UPDATE self-clears */
+         } else if (off == DISP_CC_MDSS_DPTX0_AUX_CBCR || off == DISP_CC_MDSS_DPTX0_LINK_CBCR ||
+-                   off == DISP_CC_MDSS_DPTX0_LINK_INTF_CBCR || off == DISP_CC_MDSS_DPTX0_CRYPTO_CBCR ||
++                   off == DISP_CC_MDSS_DPTX0_LINK_INTF_CBCR ||
++#if !PIPA_PORT
++                   off == DISP_CC_MDSS_DPTX0_CRYPTO_CBCR ||
++#endif
++
+                    off == DISP_CC_MDSS_DPTX0_PIXEL0_CBCR) {
+             hw->dispcc[off / 4U] = (val & 1U) ? (val & ~0x80000000U) : ((val & ~1U) | 0x80000000U);
+         } else {
+@@ -408,8 +412,14 @@ static void mock_wr32(void *ctx, A740_DP_MMIO_REGION reg, uint32_t off, uint32_t
+          * INTF1 (0x35000..0x35FFF), INTF2 (0x36000..0x36FFF),
+          * LM0 (0x44000..0x44FFF), LM1 (0x45000..0x45FFF) */
+         if ((off >= 0x04000U && off < 0x08000U) ||
++#if PIPA_PORT   /* DPU 6.0: TOP interface select, CTL0/1, INTF_1/2, LM0/1, PINGPONG_0/1, MERGE_3D_0, DSPPs */
++            off == DPU9_MDP_DISP_INTF_SEL || (off >= 0x01000U && off < 0x01400U) || (off >= 0x01600U && off < 0x04000U) ||
++            (off >= 0x6A800U && off < 0x71000U) || (off >= 0x72000U && off < 0x83100U) || (off >= 0x83200U) ||
++            (off >= 0x54000U && off < 0x6A000U) || (off >= 0x0C000U && off < 0x44000U) ||
++#else
+             (off >= 0x15000U && off < 0x16000U) ||
+             (off >= 0x35000U && off < 0x37000U) ||
++#endif
+             (off >= 0x44000U && off < 0x46000U)) {
+             hw->mdp_target0_writes++;
+         }
+@@ -474,7 +484,9 @@ static void mock_hw_init(MOCK_HW *hw, A740_DP_HW_IO *io)
+     hw->dispcc[DISP_CC_MDSS_DPTX0_AUX_CBCR / 4U] = 0x80000000U;
+     hw->dispcc[DISP_CC_MDSS_DPTX0_LINK_CBCR / 4U] = 0x80000000U;
+     hw->dispcc[DISP_CC_MDSS_DPTX0_LINK_INTF_CBCR / 4U] = 0x80000000U;
++#if !PIPA_PORT
+     hw->dispcc[DISP_CC_MDSS_DPTX0_CRYPTO_CBCR / 4U] = 0x80000000U;
++#endif
+     hw->dispcc[DISP_CC_MDSS_DPTX0_PIXEL0_CBCR / 4U] = 0x80000000U;
+     /* Pre-populate Target 0 DSI INTF_1 & INTF_2 bits in DISP_INTF_SEL */
+     hw->mdp[DPU9_MDP_DISP_INTF_SEL / 4U] = (0x01U << 8) | (0x01U << 16);
+@@ -602,10 +614,10 @@ static void test_qmp_combo_dp_phy_v6(void)
+         uint32_t exp_dec_start;
+         uint32_t exp_hsclk_sel;
+     } rates[4] = {
+-        { DP_LINK_RATE_RBR,  1U, 0x34U, 0x05U },
+-        { DP_LINK_RATE_HBR,  1U, 0x34U, 0x03U },
+-        { DP_LINK_RATE_HBR2, 2U, 0x46U, 0x01U },
+-        { DP_LINK_RATE_HBR3, 0U, 0x34U, 0x00U },
++        { DP_LINK_RATE_RBR,  1U, PIPA_PORT ? 0x69U : 0x34U, 0x05U },
++        { DP_LINK_RATE_HBR,  1U, PIPA_PORT ? 0x69U : 0x34U, 0x03U },
++        { DP_LINK_RATE_HBR2, 2U, PIPA_PORT ? 0x8CU : 0x46U, 0x01U },
++        { DP_LINK_RATE_HBR3, 0U, PIPA_PORT ? 0x69U : 0x34U, 0x00U },
+     };
+     uint32_t i;
+ 
+@@ -646,7 +658,7 @@ static void test_qmp_combo_dp_phy_v6(void)
+         /* Swing=1, Pre-emph=2 table lookup (OR'd with DP_PHY_TXn_MUX_EN 0x20) */
+         if (rates[i].rate_code <= DP_LINK_RATE_HBR) {
+             assert(hw.qmp[(QMP_V3_DP_TXA_BASE + QSERDES_V6_TX_TX_DRV_LVL) / 4U] == 0x3FU);
+-            assert(hw.qmp[(QMP_V3_DP_TXA_BASE + QSERDES_V6_TX_TX_EMP_POST1_LVL) / 4U] == 0x35U);
++            assert(hw.qmp[(QMP_V3_DP_TXA_BASE + QSERDES_V6_TX_TX_EMP_POST1_LVL) / 4U] == (PIPA_PORT ? 0x32U : 0x35U));
+         } else {
+             assert(hw.qmp[(QMP_V3_DP_TXA_BASE + QSERDES_V6_TX_TX_DRV_LVL) / 4U] == 0x3FU);
+             assert(hw.qmp[(QMP_V3_DP_TXA_BASE + QSERDES_V6_TX_TX_EMP_POST1_LVL) / 4U] == 0x36U);
+@@ -705,12 +717,12 @@ static void test_dispcc_dp0_clocks(void)
+     assert(a740_dispcc_enable_aux_clk(&io) != 0);
+ 
+     /* Verify AUX_CBCR is 0x8058 (NOT old typo 0x805C!) */
+-    assert(DISP_CC_MDSS_DPTX0_AUX_CBCR == 0x8058U);
++    assert(DISP_CC_MDSS_DPTX0_AUX_CBCR == (PIPA_PORT ? 0x2054U : 0x8058U));
+     mock_hw_init(&hw, &io);
+     assert(a740_dispcc_enable_aux_clk(&io) == 0);
+-    assert((hw.dispcc[0x8058U / 4U] & 0x80000000U) == 0U);
+-    assert((hw.dispcc[0x8058U / 4U] & 1U) == 1U);
+-    assert(hw.dispcc[0x805CU / 4U] == 0U);
++    assert((hw.dispcc[DISP_CC_MDSS_DPTX0_AUX_CBCR / 4U] & 0x80000000U) == 0U);
++    assert((hw.dispcc[DISP_CC_MDSS_DPTX0_AUX_CBCR / 4U] & 1U) == 1U);
++    assert(hw.dispcc[(DISP_CC_MDSS_DPTX0_AUX_CBCR + 4U) / 4U] == 0U);
+ 
+     /* Link clocks: LINK_RCGR=0x8170 src_sel=1, LINK_CBCR=0x8040, LINK_INTF_CBCR=0x8048 */
+     assert(a740_dispcc_enable_link_clks(&io) == 0);
+@@ -923,7 +935,7 @@ static void test_dpu9_intf0_pipeline(void)
+     assert(hw.mdp_target0_writes == 0U);
+ 
+     /* Target 0's INTF_1 & INTF_2 bits in DISP_INTF_SEL preserved, INTF_0 set to INTF_DP (0x0A) */
+-    assert(hw.mdp[DPU9_MDP_DISP_INTF_SEL / 4U] == ((0x01U << 16) | (0x01U << 8) | 0x0AU));
++    assert(hw.mdp[DPU9_MDP_DISP_INTF_SEL / 4U] == ((0x01U << 16) | (0x01U << 8) | (PIPA_PORT ? 0U : 0x0AU)));
+     assert(hw.mdp[DPU9_MDP_DP_PHY_INTF_SEL / 4U] == 0x41U);
+ 
+     /* Verify VIG2 (0x8000), LM2 (0x46000), INTF_0 (0x34000), CTL_2 (0x17000) registers */
+@@ -942,7 +954,7 @@ static void test_dpu9_intf0_pipeline(void)
+     assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SW_PIX_EXT_C0_REQ_PIXELS) / 4U] == ((1080U << 16) | 1920U));
+     assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SW_PIX_EXT_C1C2_REQ_PIXELS) / 4U] == ((1080U << 16) | 1920U));
+     assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_SW_PIX_EXT_C3_REQ_PIXELS) / 4U] == ((1080U << 16) | 1920U));
+-    assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_DANGER_LUT) / 4U] == 0x0003FFFFU);
++    assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_DANGER_LUT) / 4U] == (PIPA_PORT ? 0xFU : 0x0003FFFFU));
+     assert(hw.mdp[(DPU9_SSPP_VIG2_OFFSET + DPU9_SSPP_QOS_CTRL) / 4U] == 0x00000001U);
+     assert(hw.mdp[(DPU9_MERGE_3D_1_OFFSET + DPU9_MERGE_3D_MODE) / 4U] == 0U); /* single LM */
+ 
+@@ -990,7 +1002,7 @@ static void test_dpu9_intf0_pipeline(void)
+         /* MERGE_3D_1 + CTL_2 dual-LM routing */
+         assert(hw.mdp[(DPU9_MERGE_3D_1_OFFSET + DPU9_MERGE_3D_MODE) / 4U] == 0x3U); /* BLEND_3D_H_ROW_INT */
+         assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_MERGE_3D_ACTIVE) / 4U] == (1U << 1));
+-        assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_FETCH_PIPE_ACTIVE) / 4U] == ((1U << 18) | (1U << 19)));
++        assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_FETCH_PIPE_ACTIVE) / 4U] == (PIPA_PORT ? 0U : ((1U << 18) | (1U << 19))));
+         assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_LM2) / 4U] == ((1U << 24) | (1U << 6)));
+         assert(hw.mdp[(DPU9_CTL2_OFFSET + DPU9_CTL_LAYER_LM3) / 4U] == ((1U << 24) | (1U << 26)));
+ 
+@@ -1359,6 +1371,8 @@ static void test_displayid_block2_dual_mode_edid(void)
+ 
+ int main(void)
+ {
++    assert(a740_dp_rate_cap == (PIPA_PORT ? DP_LINK_RATE_HBR2 : DP_LINK_RATE_HBR3));
++    a740_dp_rate_cap = DP_LINK_RATE_HBR3;       /* the tests walk through all rates */
+     printf("=== SM8550 Adreno740-KMD 1:1 Linux DisplayPort Host Verification ===\n");
+     test_altmode_ipc_contract();
+     test_ps5169_retimer();
+-- 
+2.43.0
+

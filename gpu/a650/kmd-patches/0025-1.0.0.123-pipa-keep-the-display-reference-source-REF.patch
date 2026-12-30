@@ -1,0 +1,61 @@
+From e5e435a3f8bb20a1042c4cd5cce2a1393a182a65 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 00:20:42 +0530
+Subject: [PATCH 25/25] 1.0.0.123: pipa: keep the display reference source
+ (REFGEN) on
+
+---
+ kmd/src/disp.c | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index e17f367..0250eb5 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -680,6 +680,27 @@ static BOOLEAN DpGateOpen(volatile UCHAR *Cc)
+ #define DpGateOpen(cc) IsG116GateOpenQuiet(cc)
+ #endif
+ 
++/* REFGEN (0x088E7000) is the reference source shared by the USB and DSI PHYs. Unless the display asks for it itself
++ * (Linux qcom-refgen-regulator.c, sm8250: PWRDWN_CTRL5 bit 0), it follows the USB block: after a USB role change it
++ * toggled and the panel went black for moments (pipa, 30 Dec 2026). The first call is at PASSIVE_LEVEL and maps it. */
++static VOID DispPipaRefgenOn(VOID)
++{
++#if PIPA_PORT
++    static volatile UCHAR *va = NULL;
++    ULONG v;
++    if (va == NULL) {
++        PHYSICAL_ADDRESS pa;
++        if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
++        pa.QuadPart = 0x088E7000LL;
++        va = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
++        if (va == NULL) return;
++        LogPrint("pipa: display reference source ctrl=0x%x status=0x%x\n", MmioR32(va, 0x80u), MmioR32(va, 0x0Cu));
++    }
++    v = MmioR32(va, 0x80u);
++    if ((v & 1u) == 0u) MmioW32(va, 0x80u, v | 1u);
++#endif
++}
++
+ /* Preserve underruns for DispReadTop0UdrStatus even when a VSYNC clears TOP0. */
+ static ULONG DispAckTop0(VOID)
+ {
+@@ -3863,6 +3884,7 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
+         mdpPa.QuadPart  = (LONGLONG)MDP_BASE_PA;
+         mdssPa.QuadPart = (LONGLONG)DPU9_MDSS_BASE_PA;
+         ccPa.QuadPart   = (LONGLONG)DISP_CC_BASE_PA;
++        DispPipaRefgenOn();
+         g_MdpVa    = (volatile UCHAR *)MmMapIoSpaceEx(mdpPa, MDP_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+         g_MdssVa   = (volatile UCHAR *)MmMapIoSpaceEx(mdssPa, DPU9_MDSS_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+         g_DispCcVa = (volatile UCHAR *)MmMapIoSpaceEx(ccPa, DISP_CC_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+@@ -8244,6 +8266,7 @@ static VOID DispPipaPanelWake(VOID)
+ 
+ static VOID DispPipaScanout(BOOLEAN On)
+ {
++    if (On) DispPipaRefgenOn();
+     LARGE_INTEGER wait;
+     ULONG i;
+     wait.QuadPart = -400000LL;                       /* 40 ms: the running frame finishes */
+-- 
+2.43.0
+

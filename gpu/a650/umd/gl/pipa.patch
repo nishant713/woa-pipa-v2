@@ -1,0 +1,59 @@
+--- a/src/freedreno/drm/wddm/fd_wddm.c	2026-12-28 19:00:09.990397516 +0530
++++ b/src/freedreno/drm/wddm/fd_wddm.c	2026-12-28 19:00:53.159743448 +0530
+@@ -2849,8 +2849,8 @@
+ 
+ #ifndef WINPTHREAD_TIME_DECL
+ #undef clock_gettime
+-int clock_gettime(int clk, struct timespec *ts);
+-int clock_gettime(int clk, struct timespec *ts) { return fd_wddm_clock_gettime(clk, ts); }
++/* pipa: llvm-mingw provides clock_gettime */
++/* pipa: llvm-mingw provides clock_gettime */
+ #endif
+ 
+ int fd_wddm_ioctl(int fd, unsigned long request, ...) { (void)fd; (void)request; errno = ENOTTY; return -1; }
+--- a/src/gallium/drivers/zink/zink_screen.c	2026-12-28 19:17:40.500450034 +0530
++++ b/src/gallium/drivers/zink/zink_screen.c	2026-12-28 19:00:53.155579997 +0530
+@@ -126,8 +126,11 @@
+    (void)once; (void)param; (void)ctx;
+ #if defined(_M_IX86) || defined(__i386__)
+    const char *icd_name = "vulkan_freedreno_x86.dll";
++#elif defined(__arm64ec__) || defined(_M_ARM64EC)
++   const char *icd_name = "vulkan_freedreno_x64.dll";
+ #else
+-   const char *icd_name = "vulkan_freedreno.dll";
++   /* pipa: System32\\vulkan_freedreno.dll belongs to the old elish driver */
++   const char *icd_name = "vulkan_a650_a64.dll";
+ #endif
+    HMODULE mod = NULL;
+    HMODULE self_mod = NULL;
+--- a/src/gallium/targets/wgl/adreno740_ogl_dispatch.c	2026-12-28 19:00:09.991386430 +0530
++++ b/src/gallium/targets/wgl/adreno740_ogl_dispatch.c	2026-12-28 19:05:40.961559704 +0530
+@@ -9,7 +9,9 @@
+ typedef VOID (APIENTRY *PFN_SETPROCTABLE)(PGLCLTPROCTABLE);
+ typedef struct _PRESENTBUFFERS *LPPRESENTBUFFERS;
+ 
+-#ifdef _WIN64
++#if defined(__arm64ec__) || defined(_M_ARM64EC)
++#define SUFFIX L"_x64.dll" /* pipa: x64 processes need the ARM64EC build */
++#elif defined(_WIN64)
+ #define SUFFIX L".dll"
+ #else
+ #define SUFFIX L"_x86.dll"
+--- a/src/gallium/targets/wgl/meson.build	2026-12-28 19:17:40.498524994 +0530
++++ b/src/gallium/targets/wgl/meson.build	2026-12-28 19:05:22.745625013 +0530
+@@ -12,6 +12,7 @@
+ 
+ gallium_wgl_name = get_option('gallium-wgl-dll-name')
+ wgl_sources = ['wgl.c']
++wgl_sources += files('../../../freedreno/drm/wddm/fd_wddm.c')  # pipa: zink's wsi shims
+ _wgl_windres = find_program('aarch64-w64-mingw32-windres', 'i686-w64-mingw32-windres', 'llvm-windres', 'windres', required : false)
+ if _wgl_windres.found()
+   wgl_sources += custom_target(
+@@ -27,6 +28,7 @@
+   vs_module_defs : wgl_def,
+   include_directories : [
+     inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_wgl, inc_gallium_winsys, inc_gallium_winsys_sw, inc_gallium_drivers,
++    include_directories('../../../freedreno/drm/wddm/include', '../../../freedreno/drm/wddm'),
+   ],
+   link_whole : [libwgl],
+   link_with : [
