@@ -1,0 +1,35 @@
+From 84359c91119496d5912bcb902aec380dd0cd9fec Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 17:10:49 +0530
+Subject: [PATCH 26/28] 1.0.0.124: DisplayPort plug channel: permanent callback
+ objects, so both drivers open the same one
+
+---
+ kmd/src/dp.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/kmd/src/dp.c b/kmd/src/dp.c
+index 9afd4f7..d08b4e3 100644
+--- a/kmd/src/dp.c
++++ b/kmd/src/dp.c
+@@ -1859,7 +1859,7 @@ VOID DpInitAndProbe(VOID)
+         UNICODE_STRING cbName;
+         OBJECT_ATTRIBUTES oa;
+         RtlInitUnicodeString(&cbName, L"\\Callback\\WinShengDpAltMode");
+-        InitializeObjectAttributes(&oa, &cbName, OBJ_CASE_INSENSITIVE, NULL, NULL);
++        InitializeObjectAttributes(&oa, &cbName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+         if (NT_SUCCESS(ExCreateCallback(&g_DpAltModeCbObj, &oa, TRUE, TRUE)) && g_DpAltModeCbObj != NULL) {
+             g_DpAltModeReg = ExRegisterCallback(g_DpAltModeCbObj, DpAltModeCallback, NULL);
+             LogPrint("dp: registered \\Callback\\WinShengDpAltMode reg=%p\n", g_DpAltModeReg);
+@@ -1870,7 +1870,7 @@ VOID DpInitAndProbe(VOID)
+         OBJECT_ATTRIBUTES oa;
+         PCALLBACK_OBJECT reqObj = NULL;
+         RtlInitUnicodeString(&reqName, L"\\Callback\\WinShengDpAltModeReq");
+-        InitializeObjectAttributes(&oa, &reqName, OBJ_CASE_INSENSITIVE, NULL, NULL);
++        InitializeObjectAttributes(&oa, &reqName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+         if (NT_SUCCESS(ExCreateCallback(&reqObj, &oa, TRUE, TRUE)) && reqObj != NULL) {
+             ExNotifyCallback(reqObj, (PVOID)(ULONG_PTR)A740_DP_ALTMODE_REQ_RESYNC, NULL);
+             ObDereferenceObject(reqObj);
+-- 
+2.43.0
+

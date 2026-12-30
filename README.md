@@ -6,7 +6,7 @@ Bring-up notes, patches and tooling for running **Windows 11 Pro ARM64** on the
 [WOA-Project Kona BSP](https://github.com/WOA-Project/windows_silicon_qcom_kona).
 
 > ⚠️ Experimental. Works as a daily desktop on the author's tablet: touch, Wi-Fi, Bluetooth, GPU, sound, front camera, sensors,
-> video decoding and 15 W charging. Rear camera, USB-C video output and fast charging above 15 W do not work, and standby
+> video decoding, HDMI over USB-C and 15 W charging. Rear camera, sound over HDMI and charging above 15 W do not work, and standby
 > still uses too much power. Everything here can brick your device if misused. Back up all partitions first, and prefer
 > `fastboot boot` over flashing.
 
@@ -35,8 +35,8 @@ State of the author's tablet. 🔒 = this version is not in the public source or
 | Bluetooth (QCA6390, UART) | ✅ set up by [`drivers/pipapwr`](drivers/pipapwr). **Range fixed on 28 Dec**: the antenna switch supply L16A was off, see [`docs/WIFI_BLUETOOTH.md`](docs/WIFI_BLUETOOTH.md) |
 | USB-C: mouse, keyboard, hub | ✅ the port supplies 5 V 🔒 |
 | USB-C: tablet connected to a PC | ✅ file access from the PC, automatic switching between PC, accessories and charger 🔒. Measured at USB 2 speed only |
-| USB-C: HDMI / DisplayPort | ⏳ no picture yet. Driver code is in GPU driver 1.0.0.122 and later, off by default |
-| **GPU (Adreno 650)** | ✅ Direct3D 11 for ARM64, x64 and 32-bit apps, OpenGL 4.6 (OpenGL and 32-bit checked with small test programs only), 🚧 Direct3D 12 (basic test only). Smooth 120 Hz desktop, brightness, sleep/wake, all orientations. Driver 1.0.0.123, source in [`gpu/a650/`](gpu/a650) |
+| USB-C: HDMI / DisplayPort | ✅ desktop on a TV through a USB-C hub: 1080p at 60 Hz, 4K at 30 Hz, plug either way round, back by itself after replugging and standby 🔒 (needs the USB-C driver). Tested with one hub and one TV. No sound on the TV yet |
+| **GPU (Adreno 650)** | ✅ Direct3D 11 for ARM64, x64 and 32-bit apps, OpenGL 4.6 (OpenGL and 32-bit checked with small test programs only), 🚧 Direct3D 12 (basic test only). Smooth 120 Hz desktop, brightness, sleep/wake, all orientations. Driver 1.0.0.126, source in [`gpu/a650/`](gpu/a650) |
 | Video decoding (Venus) | ✅ H.264, HEVC and VP9 up to 4K in tests, 1080p60 VP9 in Edge with some dropped frames 🔒. No AV1 (not supported by the chip); 10-bit VP9 untested |
 | **Speakers** (4× AW88261 via ADSP, TDM) | ✅ own driver [`drivers/pipa-audio`](drivers/pipa-audio), based on lgs3137's elish audio driver (BSD-2-Clause-Patent). The right side crackles above about 70 % volume. See [`docs/AUDIO.md`](docs/AUDIO.md) |
 | Microphone | ✅ main microphone, mono 🔒 |
@@ -77,7 +77,7 @@ Binary patches to Qualcomm drivers are kept **local only** (not redistributable)
 | `qpep/` | Build scripts for the PEP on the Windows PC |
 | `linux/` | Ubuntu side: GRUB boot menu config, UCM audio profile, WirePlumber rule, read-only register dump tools, 26.04 build script |
 | `drivers/` | Own drivers: touch, backlight, battery, charging (`pipachg`), CPU governor (`pipadvfs`), Bluetooth and power/SMMU helper (`pipapwr`), Bluetooth probe (`pipabt`), GPU power helper (`pipagpu`), speakers (`pipa-audio`), front camera + virtual camera (`pipacam`), sensors (`pipasensors`) |
-| `gpu/a650/` | Adreno 650 driver patches (up to 1.0.0.123) and build files for Direct3D 11/12, Vulkan and OpenGL (AGPL-3.0) |
+| `gpu/a650/` | Adreno 650 driver patches (up to 1.0.0.126) and build files for Direct3D 11/12, Vulkan and OpenGL (AGPL-3.0) |
 | `tools/hw/` | Small test drivers for clocks, rails, sleep states, PCIe and the Wi-Fi/Bluetooth chip |
 | `uefi/qtimer/` | Scripts that add an always-on timer entry (CSRT) to a Mu image |
 | `tools/gpu_probe/` | D3D11 / ANGLE / Electron probes used to debug apps on the GPU |

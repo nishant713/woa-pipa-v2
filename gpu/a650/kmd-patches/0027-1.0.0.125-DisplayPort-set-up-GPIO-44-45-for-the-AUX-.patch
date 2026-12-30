@@ -1,0 +1,28 @@
+From 13bb0f0f21c0f8f8b0dfb7383f8c5426b6ed3a64 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 17:37:04 +0530
+Subject: [PATCH 27/28] 1.0.0.125: DisplayPort: set up GPIO 44/45 for the AUX
+ switch (FSA4480)
+
+---
+ kmd/src/dp.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/kmd/src/dp.c b/kmd/src/dp.c
+index d08b4e3..e28c65e 100644
+--- a/kmd/src/dp.c
++++ b/kmd/src/dp.c
+@@ -976,6 +976,10 @@ static BOOLEAN DpPipaSeOpen(ULONG Se, volatile UCHAR **Out)   /* 1 = FSA4480, 3
+     MmUnmapIoSpace((PVOID)gcc, 0x60000u);
+     if ((cb & 0x80000000u) != 0u) { LogPrint("dp: i2c se%u clock off (%08x)\n", Se, cb); return FALSE; }
+     if (InterlockedExchange(&once[Se == 3u], 1) == 0) {
++        if (Se == 1u) {   /* the firmware leaves these two as plain inputs: the AUX switch did not answer */
++            DpPipaGpio(44u, 1u, 3u, FALSE, FALSE); DpPipaGpio(45u, 1u, 3u, FALSE, FALSE);
++            KeStallExecutionProcessor(50u);
++        }
+         if (Se == 3u) {
+             DpPipaGpio(52u, 1u, 3u, FALSE, FALSE); DpPipaGpio(53u, 1u, 3u, FALSE, FALSE);
+             DpPipaGpio(69u, 0u, 3u, TRUE, TRUE);
+-- 
+2.43.0
+

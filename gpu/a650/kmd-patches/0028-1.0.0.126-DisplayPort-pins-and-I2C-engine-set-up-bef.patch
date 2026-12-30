@@ -1,0 +1,79 @@
+From 90173dec128bc5222c29bbeec250e407bf00e92f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 20:08:20 +0530
+Subject: [PATCH 28/28] 1.0.0.126: DisplayPort: pins and I2C engine set up
+ before every use (Windows parks them), as Linux geni_se_init
+
+---
+ kmd/src/dp.c | 33 ++++++++++++++++++++++-----------
+ 1 file changed, 22 insertions(+), 11 deletions(-)
+
+diff --git a/kmd/src/dp.c b/kmd/src/dp.c
+index e28c65e..8bc7507 100644
+--- a/kmd/src/dp.c
++++ b/kmd/src/dp.c
+@@ -954,15 +954,28 @@ static VOID DpPipaGpio(ULONG Pin, ULONG Func, ULONG Pull, BOOLEAN Out, BOOLEAN H
+     g = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
+     if (g == NULL) return;
+     was = DpRd32(g, 0u);
++    if (!Out && was == (Pull | (Func << 2))) { MmUnmapIoSpace((PVOID)g, 0x1000u); return; }
+     if (Out) DpWr32(g, 4u, High ? 2u : 0u);
+     DpWr32(g, 0u, Pull | (Func << 2) | (Out ? (1u << 9) : 0u));
+     LogPrint("dp: gpio%u ctl %08x -> %08x io %08x\n", Pin, was, DpRd32(g, 0u), DpRd32(g, 4u));
+     MmUnmapIoSpace((PVOID)g, 0x1000u);
+ }
+ 
++/* as Linux geni_se_init(): the engine must be idle on entry; a transfer on parked pins leaves it hung (status 41 seen) */
++static VOID DpPipaSeInit(volatile UCHAR *se)
++{
++    DpWr32(se, 0xE18u, 0u); DpWr32(se, 0x618u, 0xFFFFFFFFu); DpWr32(se, 0x648u, 0xFFFFFFFFu);
++    DpWr32(se, 0xC44u, 0xFFFFFFFFu); DpWr32(se, 0xD44u, 0xFFFFFFFFu); DpWr32(se, 0xE1Cu, 0xFu);
++    DpWr32(se, 0x28u, DpRd32(se, 0x28u) | 0x7Fu); DpWr32(se, 0xE30u, DpRd32(se, 0xE30u) | 0x1Bu);
++    DpWr32(se, 0x24u, 0x7Fu); DpWr32(se, 0x20u, 1u); DpWr32(se, 0x258u, 0u);
++    DpWr32(se, 0x614u, DpRd32(se, 0x614u) | 0xFC00007Fu);
++    DpWr32(se, 0x7Cu, 0u); DpWr32(se, 0x48u, (7u << 4) | 1u); DpWr32(se, 0x278u, (10u << 20) | (11u << 10) | 26u);   /* 100 kHz */
++    DpWr32(se, 0x284u, 0x7F8FEu); DpWr32(se, 0x288u, 0xFFEFEu);
++}
++
+ static BOOLEAN DpPipaSeOpen(ULONG Se, volatile UCHAR **Out)   /* 1 = FSA4480, 3 = PS5169 */
+ {
+-    static LONG once[2];
++    static LONG once;
+     PHYSICAL_ADDRESS pa; volatile UCHAR *gcc, *se = NULL; ULONG cb = 0x80000000u, t;
+     pa.QuadPart = 0x00100000LL;
+     gcc = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x60000u, PAGE_READWRITE | PAGE_NOCACHE);
+@@ -975,16 +988,13 @@ static BOOLEAN DpPipaSeOpen(ULONG Se, volatile UCHAR **Out)   /* 1 = FSA4480, 3
+     }
+     MmUnmapIoSpace((PVOID)gcc, 0x60000u);
+     if ((cb & 0x80000000u) != 0u) { LogPrint("dp: i2c se%u clock off (%08x)\n", Se, cb); return FALSE; }
+-    if (InterlockedExchange(&once[Se == 3u], 1) == 0) {
+-        if (Se == 1u) {   /* the firmware leaves these two as plain inputs: the AUX switch did not answer */
+-            DpPipaGpio(44u, 1u, 3u, FALSE, FALSE); DpPipaGpio(45u, 1u, 3u, FALSE, FALSE);
+-            KeStallExecutionProcessor(50u);
+-        }
+-        if (Se == 3u) {
+-            DpPipaGpio(52u, 1u, 3u, FALSE, FALSE); DpPipaGpio(53u, 1u, 3u, FALSE, FALSE);
+-            DpPipaGpio(69u, 0u, 3u, TRUE, TRUE);
+-            KeStallExecutionProcessor(2000u);
+-        }
++    /* every time: Windows parks these pins again (ctl 3 seen after a standby), and then the AUX switch does not answer */
++    DpPipaGpio(Se == 1u ? 44u : 52u, 1u, 3u, FALSE, FALSE);
++    DpPipaGpio(Se == 1u ? 45u : 53u, 1u, 3u, FALSE, FALSE);
++    KeStallExecutionProcessor(20u);
++    if (Se == 3u && InterlockedExchange(&once, 1) == 0) {
++        DpPipaGpio(69u, 0u, 3u, TRUE, TRUE);
++        KeStallExecutionProcessor(2000u);
+     }
+     pa.QuadPart = 0x00880000LL + (LONGLONG)Se * 0x4000LL;
+     se = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x4000u, PAGE_READWRITE | PAGE_NOCACHE);
+@@ -994,6 +1004,7 @@ static BOOLEAN DpPipaSeOpen(ULONG Se, volatile UCHAR **Out)   /* 1 = FSA4480, 3
+         MmUnmapIoSpace((PVOID)se, 0x4000u);
+         return FALSE;
+     }
++    DpPipaSeInit(se);
+     *Out = se;
+     return TRUE;
+ }
+-- 
+2.43.0
+

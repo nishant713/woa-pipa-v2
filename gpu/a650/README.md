@@ -27,8 +27,9 @@ Registry values under `HKLM\SYSTEM\CurrentControlSet\Services\Adreno650\Paramete
 - `ScreenOffGatesDsiClocks`, `ScreenOffPanelSleep`: optional. `ScreenOffGatesMdpClocks`: leave it at 0 (no saving, and the one wake attempt with it failed).
 - Standby log in `C:\Windows\pipa-standby.log` (clocks, power domains, AOSS sleep counters).
 
-## 1.0.0.120 - 1.0.0.123 (patches 0022-0025)
+## 1.0.0.120 - 1.0.0.126 (patches 0022-0028)
 - 120: a timed-out GPU screen copy pauses for 1 s instead of using the CPU copy until restart.
 - 121: `DirectScan` shows full-screen flips directly from the display hardware (0 off, default; the author's tablet runs 2).
-- 122: `DisplayPort` (default 0): USB-C DisplayPort output. **Not working yet**, no picture on a TV so far; leave it at 0.
+- 122: `DisplayPort` (default 0): USB-C DisplayPort output. Works from 126 on; needs a USB-C driver that negotiates the display mode and reports it (callback `WinShengDpAltMode`).
 - 123: keeps the display reference source (REFGEN) on. Without it the screen flickers black after a USB role change.
+- 124-126: **HDMI works** through a USB-C hub (30 Dec): shared plug callback made permanent; the AUX switch (FSA4480, GPIO 44/45) and its I2C engine are set up before every use, because Windows parks the pins. 4K at 30 Hz and 1080p at 60 Hz on one TV and one hub, both plug directions, after a restart and after screen off. The PS5169 redriver never answers; the link works without it.
