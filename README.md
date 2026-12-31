@@ -14,12 +14,14 @@ Bring-up notes, patches and tooling for running **Windows 11 Pro ARM64** on the
 This repository holds source, patches and notes. The installer and driver downloads are in
 [woa-pipa-installer](https://github.com/nishant713/woa-pipa-installer).
 
-> **The current download (v2026.12.29) is incomplete:** it has no power driver (PEP) and no touch firmware, its UEFI lacks the
-> Wi-Fi "code 10" fix, and its drivers are older than the state below. A new release is being prepared; please wait for it.
-> No clean install has been confirmed yet.
+> **Test release [v2026.12.30](https://github.com/nishant713/woa-pipa-installer/releases/tag/v2026.12.30)** (31 Dec 2026): same driver versions as on the
+> author's tablet, power driver included, touch firmware fetched automatically, UEFI with the Wi-Fi "code 10" fix.
+> **No complete clean install has been confirmed yet**, and installing erases data: back up first and read the
+> [release notes](https://github.com/nishant713/woa-pipa-installer/blob/main/guide/RELEASE_NOTES.md). Do not use the older releases; they have no power driver.
+> Reports from clean installs, good or bad, are very welcome.
 
-## Status (2026-12-30)
-State of the author's tablet. 🔒 = this version is not in the public source or downloads yet; it is planned for the next release.
+## Status (2026-12-31)
+State of the author's tablet. 🔒 = included in the test release v2026.12.30, but this version's source is not in this repository yet.
 
 | Area | State |
 |---|---|
@@ -43,7 +45,7 @@ State of the author's tablet. 🔒 = this version is not in the public source or
 | **Front camera** (hi846) | ✅ own driver [`drivers/pipacam`](drivers/pipacam) + Windows 11 virtual camera "pipa front camera": works in browsers, Media Foundation apps, the Windows Camera app and Settings. A fix for the preview freezing after a few seconds is not yet confirmed. See [`docs/CAMERA.md`](docs/CAMERA.md) |
 | Sensors (accelerometer/gyro, ambient light) | ✅ auto-rotate and auto-brightness, [`drivers/pipasensors`](drivers/pipasensors) |
 | CPU frequency scaling | ✅ own governor [`drivers/pipadvfs`](drivers/pipadvfs) |
-| Charging | ✅ up to 15 W (5 V 3 A) from a Type-C 3 A charger 🔒, 10 W with the public [`drivers/pipachg`](drivers/pipachg). A long 15 W charge from a low battery is untested |
+| Charging | ✅ up to 15 W (5 V 3 A) from a Type-C 3 A charger 🔒. The release is set to 10 W; `MaxMa` = 3000 under `Services\pipachg\Parameters` gives 15 W. A long 15 W charge from a low battery is untested |
 | Modern standby | 🚧 sleeps and wakes. About 0.36 W measured with the Wi-Fi and Bluetooth chips switched off in standby 🔒, about 0.45-0.5 W with only Wi-Fi off. The whole chip does not reach its deepest sleep yet. See [`docs/STANDBY.md`](docs/STANDBY.md) |
 | Rear camera, charging above 15 W (USB-PD / charge pump), Miracast | ⏳ not working |
 | **Ubuntu 26.04 dual boot** | ✅ GRUB menu on the ESP (no PC needed to switch), GPU-accelerated Linux, Wi-Fi, Bluetooth, speakers. See [`docs/LINUX_DUALBOOT.md`](docs/LINUX_DUALBOOT.md) |
