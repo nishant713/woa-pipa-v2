@@ -44,6 +44,7 @@ State of the author's tablet. 🔒 = included in the test release v2026.12.30, b
 | **Speakers** (4× AW88261 via ADSP, TDM) | ✅ own driver [`drivers/pipa-audio`](drivers/pipa-audio), based on lgs3137's elish audio driver (BSD-2-Clause-Patent). The right side crackles above about 70 % volume. See [`docs/AUDIO.md`](docs/AUDIO.md) |
 | Microphone | ✅ main microphone, mono 🔒 |
 | **Front camera** (hi846) | ✅ own driver [`drivers/pipacam`](drivers/pipacam) + Windows 11 virtual camera "pipa front camera": works in browsers, Media Foundation apps, the Windows Camera app and Settings. A fix for the preview freezing after a few seconds is not yet confirmed. See [`docs/CAMERA.md`](docs/CAMERA.md) |
+| Flashlight (rear LED) | ✅ own driver and toggle program [`drivers/pipatorch`](drivers/pipatorch) |
 | Sensors (accelerometer/gyro, ambient light) | ✅ auto-rotate and auto-brightness, [`drivers/pipasensors`](drivers/pipasensors) |
 | CPU frequency scaling | ✅ own governor [`drivers/pipadvfs`](drivers/pipadvfs) |
 | Charging | ✅ up to 15 W (5 V 3 A) from a Type-C 3 A charger 🔒. The release is set to 10 W; `MaxMa` = 3000 under `Services\pipachg\Parameters` gives 15 W. A long 15 W charge from a low battery is untested |
@@ -79,7 +80,7 @@ Binary patches to Qualcomm drivers are kept **local only** (not redistributable)
 | `pep/QualcommPEP/` | QualcommPEP with the SM8250 (`qcpep8250`) port: GCC/ICB/RPMh tables from Linux sm8250 |
 | `qpep/` | Build scripts for the PEP on the Windows PC |
 | `linux/` | Ubuntu side: GRUB boot menu config, UCM audio profile, WirePlumber rule, read-only register dump tools, 26.04 build script |
-| `drivers/` | Own drivers: touch, backlight, battery, charging (`pipachg`), CPU governor (`pipadvfs`), Bluetooth and power/SMMU helper (`pipapwr`), Bluetooth probe (`pipabt`), GPU power helper (`pipagpu`), speakers (`pipa-audio`), front camera + virtual camera (`pipacam`), sensors (`pipasensors`) |
+| `drivers/` | Own drivers: touch, backlight, battery, charging (`pipachg`), CPU governor (`pipadvfs`), Bluetooth and power/SMMU helper (`pipapwr`), Bluetooth probe (`pipabt`), GPU power helper (`pipagpu`), speakers (`pipa-audio`), flashlight (`pipatorch`), front camera + virtual camera (`pipacam`), sensors (`pipasensors`) |
 | `gpu/a650/` | Adreno 650 driver patches (up to 1.0.0.126) and build files for Direct3D 11/12, Vulkan and OpenGL (AGPL-3.0) |
 | `tools/hw/` | Small test drivers for clocks, rails, sleep states, PCIe and the Wi-Fi/Bluetooth chip |
 | `uefi/qtimer/` | Scripts that add an always-on timer entry (CSRT) to a Mu image |

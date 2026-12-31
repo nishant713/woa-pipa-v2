@@ -652,10 +652,12 @@ typedef struct _FDO_CTX {
     /* 11 Dec: link probe (signal strength / tx power of the connected device, every 2 s) */
     volatile USHORT linkHandle; volatile BOOLEAN linkLe; volatile LONG probePending;
     ULONG probeCount, probeAcl;
+    /* 29 Dec: radio off in standby */
+    WDFDEVICE child; KEVENT childGone, childDead, ctl; BOOLEAN lingering; volatile LONG dispOff, onBatt; PVOID cbDisp, cbAc; PUCHAR maskSave;
 } FDO_CTX, *PFDO_CTX;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FDO_CTX, FdoCtx)
 
-typedef struct _PDO_CTX { WDFDEVICE parent; } PDO_CTX, *PPDO_CTX;
+typedef struct _PDO_CTX { WDFDEVICE parent; BOOLEAN radio; } PDO_CTX, *PPDO_CTX;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PDO_CTX, PdoCtx)
 
 EVT_WDF_INTERRUPT_ISR BtIsr;
@@ -892,6 +894,7 @@ VOID AckWork(WDFWORKITEM wi)
     PFDO_CTX c = FdoCtx((WDFDEVICE)WdfWorkItemGetParentObject(wi));
     static const UCHAR ack = 0xFC;
     WdfSpinLockAcquire(c->txLock);
+    if (!c->se) { WdfSpinLockRelease(c->txLock); return; }
     UartTx(c->se, &ack, 1);
     c->ibsAwake = TRUE;
     WdfSpinLockRelease(c->txLock);
@@ -913,12 +916,13 @@ static NTSTATUS WriteHci(PFDO_CTX c, WDFREQUEST req, size_t inLen)
         static const UCHAR wake = 0xFD; ULONG tries; LARGE_INTEGER to; to.QuadPart = -10000LL * 20;
         for (tries = 0; tries < 10 && !c->ibsAwake; tries++) {
             KeClearEvent(&c->wakeAck);
-            WdfSpinLockAcquire(c->txLock); UartTx(c->se, &wake, 1); WdfSpinLockRelease(c->txLock);
+            WdfSpinLockAcquire(c->txLock); if (c->se) UartTx(c->se, &wake, 1); WdfSpinLockRelease(c->txLock);
             KeWaitForSingleObject(&c->wakeAck, Executive, KernelMode, FALSE, &to);
         }
         if (!c->ibsAwake) { c->ibsWakeTimeout++; c->ibsAwake = TRUE; LOG("bthx: no WAKE_ACK from controller, sending anyway"); }
     }
     WdfSpinLockAcquire(c->txLock);
+    if (!c->se || !c->ready) { WdfSpinLockRelease(c->txLock); ExFreePool(buf); return STATUS_DEVICE_NOT_CONNECTED; }
     UartTx(c->se, buf, 1 + h->DataLen);
     WdfSpinLockRelease(c->txLock);
     ExFreePool(buf);
@@ -956,7 +960,8 @@ VOID FdoIoctl(WDFQUEUE q, WDFREQUEST req, size_t outLen, size_t inLen, ULONG cod
         else if (*pt == HciPacketAclData) { tq = c->aclQueue; list = &c->aclList; cnt = &c->aclCount; }
         else { st = STATUS_INVALID_PARAMETER; break; }
         WdfSpinLockAcquire(c->pktLock);
-        if (!IsListEmpty(list)) { pk = CONTAINING_RECORD(RemoveHeadList(list), PKT, le); (*cnt)--; }
+        if (!c->ready) st = STATUS_DEVICE_NOT_CONNECTED;      /* radio off, a program still holds the old device */
+        else if (!IsListEmpty(list)) { pk = CONTAINING_RECORD(RemoveHeadList(list), PKT, le); (*cnt)--; }
         else st = WdfRequestForwardToIoQueue(req, tq);
         WdfSpinLockRelease(c->pktLock);
         if (pk) { CompleteRead(req, pk->type, pk->data, pk->len); ExFreePool(pk); return; }
@@ -985,10 +990,22 @@ VOID PdoInternalIoctl(WDFQUEUE q, WDFREQUEST req, size_t outLen, size_t inLen, U
     PdoIoctl(q, req, outLen, inLen, code);
 }
 
+/* the radio's PDO is really gone (removed, all handles closed): only now may the same id be added again */
+EVT_WDF_OBJECT_CONTEXT_CLEANUP PdoCleanup;
+VOID PdoCleanup(WDFOBJECT o)
+{
+    PPDO_CTX pc = PdoCtx((WDFDEVICE)o);
+    if (pc->radio) KeSetEvent(&FdoCtx(pc->parent)->childGone, 0, FALSE);
+}
+
+/* Windows has told every Bluetooth driver above that the radio is gone: nothing will use the chip any more */
+EVT_WDF_DEVICE_SURPRISE_REMOVAL PdoSurprise;
+VOID PdoSurprise(WDFDEVICE d) { KeSetEvent(&FdoCtx(PdoCtx(d)->parent)->childDead, 0, FALSE); }
+
 static NTSTATUS AddChild(PFDO_CTX c)
 {
     PWDFDEVICE_INIT init; NTSTATUS st; WDFDEVICE child; WDF_OBJECT_ATTRIBUTES a; WDF_IO_QUEUE_CONFIG qc;
-    WDF_DEVICE_PNP_CAPABILITIES caps;
+    WDF_PNPPOWER_EVENT_CALLBACKS pp; WDF_DEVICE_PNP_CAPABILITIES caps;
     DECLARE_CONST_UNICODE_STRING(hwid, L"PIPA\\QCA6390_UART");
     DECLARE_CONST_UNICODE_STRING(compat, L"MS_BTHX_BTHMINI");
     DECLARE_CONST_UNICODE_STRING(inst, L"00");
@@ -1004,10 +1021,15 @@ static NTSTATUS AddChild(PFDO_CTX c)
     if (!NT_SUCCESS(st)) { WdfDeviceInitFree(init); return st; }
     WdfPdoInitSetDefaultLocale(init, 0x409);
     WdfPdoInitAllowForwardingRequestToParent(init);
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pp); pp.EvtDeviceSurpriseRemoval = PdoSurprise;
+    WdfDeviceInitSetPnpPowerEventCallbacks(init, &pp);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&a, PDO_CTX);
+    a.EvtCleanupCallback = PdoCleanup;
     st = WdfDeviceCreate(&init, &a, &child);
     if (!NT_SUCCESS(st)) { WdfDeviceInitFree(init); return st; }
     PdoCtx(child)->parent = c->dev;
+    PdoCtx(child)->radio = TRUE;
+    KeClearEvent(&c->childGone); KeClearEvent(&c->childDead);
     WDF_DEVICE_PNP_CAPABILITIES_INIT(&caps);
     caps.Removable = WdfFalse; caps.SurpriseRemovalOK = WdfTrue; caps.UniqueID = WdfTrue;
     WdfDeviceSetPnpCapabilities(child, &caps);
@@ -1021,6 +1043,7 @@ static NTSTATUS AddChild(PFDO_CTX c)
     st = WdfFdoAddStaticChild(c->dev, child);
     WdfFdoUnlockStaticChildListFromIteration(c->dev);
     if (!NT_SUCCESS(st)) WdfObjectDelete(child);
+    else c->child = child;
     return st;
 }
 
@@ -1082,40 +1105,79 @@ static VOID ProbeCmd(PFDO_CTX c, USHORT op, const UCHAR *par, UCHAR plen)
         static const UCHAR wake = 0xFD;
         for (tries = 0; tries < 10 && !c->ibsAwake; tries++) {
             KeClearEvent(&c->wakeAck);
-            WdfSpinLockAcquire(c->txLock); UartTx(c->se, &wake, 1); WdfSpinLockRelease(c->txLock);
+            WdfSpinLockAcquire(c->txLock); if (c->se) UartTx(c->se, &wake, 1); WdfSpinLockRelease(c->txLock);
             KeWaitForSingleObject(&c->wakeAck, Executive, KernelMode, FALSE, &to);
         }
         c->ibsAwake = TRUE;
     }
     InterlockedIncrement(&c->probePending);
-    WdfSpinLockAcquire(c->txLock); UartTx(c->se, b, 4u + plen); WdfSpinLockRelease(c->txLock);
+    WdfSpinLockAcquire(c->txLock); if (c->se) UartTx(c->se, b, 4u + plen); WdfSpinLockRelease(c->txLock);
 }
 
-static VOID LinkProbeLoop(PFDO_CTX c)
+/* ---- 29 Dec: radio off in standby ----
+ * Parameters\\StandbyOff 1: OffDelaySec (30) after the display goes off, on battery only (OnAc 1: always), the
+ * child PDO is reported missing, BT_EN goes low, and everything is set up again when the display is back.
+ * Not while something streams (headphones). Force 1 = off now, 2 = on now, looked at every 2 s with the
+ * display on. Log \\SystemRoot\\pipa-bt.log. */
+static VOID FLog(const char *fmt, ...)
 {
-    LARGE_INTEGER d; d.QuadPart = -10000LL * 2000;
-    for (;;) {
-        USHORT h;
-        KeDelayExecutionThread(KernelMode, FALSE, &d);
-        h = c->linkHandle;
-        if (!c->ready || h == 0xFFFF) continue;
-        if (c->probePending > 6) { c->probePending = 0; LOG("bt: probe answers missing - reset"); }
-        {
-            UCHAR p[3]; p[0] = (UCHAR)h; p[1] = (UCHAR)(h >> 8); p[2] = 0;
-            ProbeCmd(c, 0x1405, p, 2);
-            ProbeCmd(c, 0x0C2D, p, 3);                       /* type 0 = current */
-            if (c->linkLe) ProbeCmd(c, 0x2030, p, 2);
-            else { ProbeCmd(c, 0x1401, p, 2); ProbeCmd(c, 0x1403, p, 2); }
-            c->probeCount++;
-        }
+    char line[256]; size_t n = 0; IO_STATUS_BLOCK io; va_list va; HANDLE h; UNICODE_STRING name; OBJECT_ATTRIBUTES oa;
+    LARGE_INTEGER t, l; TIME_FIELDS f;
+    KeQuerySystemTimePrecise(&t); ExSystemTimeToLocalTime(&t, &l); RtlTimeToTimeFields(&l, &f);
+    RtlStringCbPrintfA(line, sizeof(line), "%02d-%02d %02d:%02d:%02d ", f.Month, f.Day, f.Hour, f.Minute, f.Second);
+    RtlStringCbLengthA(line, sizeof(line), &n);
+    va_start(va, fmt); RtlStringCbVPrintfA(line + n, sizeof(line) - n, fmt, va); va_end(va);
+    RtlStringCbCatA(line, sizeof(line), "\r\n");
+    RtlStringCbLengthA(line, sizeof(line), &n);
+    RtlInitUnicodeString(&name, L"\\SystemRoot\\pipa-bt.log");
+    InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateFile(&h, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+                                 FILE_OPEN_IF, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0))) return;
+    ZwWriteFile(h, NULL, NULL, NULL, &io, line, (ULONG)n, NULL, NULL);
+    ZwClose(h);
+}
+
+static ULONG Param(PCWSTR name, ULONG def)
+{
+    RTL_QUERY_REGISTRY_TABLE q[2]; ULONG v = def;
+    RtlZeroMemory(q, sizeof(q));
+    q[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
+    q[0].Name = (PWSTR)name; q[0].EntryContext = &v;
+    q[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_NONE;
+    if (!NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_SERVICES, L"pipapwr\\Parameters", q, NULL, NULL))) return def;
+    return v;
+}
+
+static NTSTATUS PowerSetting(LPCGUID guid, PVOID value, ULONG length, PVOID context)
+{
+    static const GUID disp = { 0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 } };
+    PFDO_CTX c = (PFDO_CTX)context; ULONG v;
+    if (!value || length < sizeof(ULONG)) return STATUS_SUCCESS;
+    v = *(ULONG *)value;
+    if (RtlEqualMemory(guid, &disp, sizeof(GUID))) InterlockedExchange(&c->dispOff, v == 0);
+    else InterlockedExchange(&c->onBatt, v != 0);          /* 0 = mains */
+    KeSetEvent(&c->ctl, 0, FALSE);
+    return STATUS_SUCCESS;
+}
+
+/* gcc_qupv3_wrap0_s6_clk, bit 16 of the QUP vote register */
+static VOID S6Vote(BOOLEAN on)
+{
+    PUCHAR g = MapPhys(GCC_VOTE_PAGE, 0x1000); ULONG v;
+    if (!g) return;
+    v = READ_REGISTER_ULONG((volatile ULONG *)(g + 0x8));
+    WRITE_REGISTER_ULONG((volatile ULONG *)(g + 0x8), on ? (v | (1u << 16)) : (v & ~(1u << 16)));
+    KeStallExecutionProcessor(100);
+    MmUnmapIoSpace(g, 0x1000);
+}
+
+static BOOLEAN RadioUp(PFDO_CTX c)
+{
+    PUCHAR se; NTSTATUS st;
+    if (c->maskSave) {
+        S6Vote(TRUE);
+        WdfInterruptAcquireLock(c->irq); c->seMask = c->maskSave; c->maskSave = NULL; WdfInterruptReleaseLock(c->irq);
     }
-}
-
-static KSTART_ROUTINE BtThread;
-static VOID BtThread(PVOID ctx)
-{
-    PFDO_CTX c = (PFDO_CTX)ctx; PUCHAR se; NTSTATUS st;
-    GetBdAddr(c);
     /* BT_EN low->high so the QCA6390 BT core boots fresh, then talk to it */
     SetOut(21, 0); MsSleep(50); SetOut(21, 1); MsSleep(150);
     se = BtProbe(c->bdaddr, TRUE);
@@ -1123,20 +1185,127 @@ static VOID BtThread(PVOID ctx)
         SetOut(21, 0); MsSleep(50); SetOut(21, 1); MsSleep(150);
         se = BtProbe(c->bdaddr, FALSE);
     }
+    if (!se) return FALSE;
+    /* switch RX to interrupt mode */
+    W(SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFF); W(SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
+    c->linkHandle = 0xFFFF;
+    c->rhead = c->rtail = 0; c->pkn = 0; c->ibsAwake = TRUE;
+    c->se = se;
+    W(SE_GENI_S_IRQ_EN, RXBITS);
+    W(SE_GENI_M_IRQ_EN, RXBITS);
+    c->ready = TRUE;
+    g_verbose = FALSE;
+    WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(50));
+    st = AddChild(c);
+    c->childAdded = NT_SUCCESS(st);
+    LOG("bt: HCI transport up, child PDO st=%08X (stray irqs before ready: %lu)", st, c->rdrop);
+    return TRUE;
+}
+
+/* FALSE = Windows has not let go of the radio yet; the chip stays powered */
+static BOOLEAN RadioDown(PFDO_CTX c)
+{
+    LARGE_INTEGER to; PUCHAR se; ULONG i; WDFREQUEST req;
+    if (c->child) {
+        NTSTATUS st = WdfPdoMarkMissing(c->child);
+        c->child = NULL; c->childAdded = FALSE;
+        if (!NT_SUCCESS(st)) FLog("mark missing st=%08X", st);
+    }
+    to.QuadPart = -10000LL * 1000;
+    /* 31 Dec: a program frozen in standby can keep a handle on the old device for hours. Windows has already sent
+     * the surprise removal then, so 3 s after that the chip may go off; RadioUp waits for the handle later. */
+    for (i = 0; i < 20; i++) {
+        if (KeWaitForSingleObject(&c->childGone, Executive, KernelMode, FALSE, &to) == STATUS_SUCCESS) break;
+        if (i >= 3 && KeReadStateEvent(&c->childDead) && Param(L"OffWhileHeld", 1)) { c->lingering = TRUE; break; }
+    }
+    if (i == 20) return FALSE;
+    WdfSpinLockAcquire(c->txLock); c->ready = FALSE; WdfSpinLockRelease(c->txLock);
+    WdfTimerStop(c->poll, TRUE);
+    se = c->se;
     if (se) {
-        /* switch RX to interrupt mode */
-        W(SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFF); W(SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
-        c->linkHandle = 0xFFFF;       /* 11 Dec link probe: no link yet */
-        c->se = se;
-        W(SE_GENI_S_IRQ_EN, RXBITS);
-        W(SE_GENI_M_IRQ_EN, RXBITS);
-        c->ready = TRUE;
-        g_verbose = FALSE;
-        WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(50));
-        st = AddChild(c);
-        c->childAdded = NT_SUCCESS(st);
-        LOG("bt: HCI transport up, child PDO st=%08X (stray irqs before ready: %lu)", st, c->rdrop);
-        LinkProbeLoop(c);             /* 11 Dec: never returns */
+        WdfInterruptAcquireLock(c->irq);
+        W(SE_IRQ_EN, 0); W(SE_GENI_M_IRQ_EN, 0); W(SE_GENI_S_IRQ_EN, 0);
+        W(SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF); W(SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFF);
+        c->rhead = c->rtail = 0;
+        WdfInterruptReleaseLock(c->irq);
+        KeFlushQueuedDpcs();
+        WdfWorkItemFlush(c->ackWork);
+        WdfSpinLockAcquire(c->txLock); WdfSpinLockRelease(c->txLock);      /* a sender still inside is done after this */
+        WdfInterruptAcquireLock(c->irq);
+        c->se = NULL;
+        c->maskSave = c->seMask; c->seMask = NULL;      /* the interrupt must not touch the port without its clock */
+        WdfInterruptReleaseLock(c->irq);
+        MmUnmapIoSpace(se, 0x4000);
+        S6Vote(FALSE);
+    }
+    WdfSpinLockAcquire(c->pktLock);
+    while (!IsListEmpty(&c->evtList)) ExFreePool(CONTAINING_RECORD(RemoveHeadList(&c->evtList), PKT, le));
+    while (!IsListEmpty(&c->aclList)) ExFreePool(CONTAINING_RECORD(RemoveHeadList(&c->aclList), PKT, le));
+    c->evtCount = c->aclCount = 0;
+    WdfSpinLockRelease(c->pktLock);
+    while (NT_SUCCESS(WdfIoQueueRetrieveNextRequest(c->evtQueue, &req))) WdfRequestComplete(req, STATUS_DEVICE_NOT_CONNECTED);
+    while (NT_SUCCESS(WdfIoQueueRetrieveNextRequest(c->aclQueue, &req))) WdfRequestComplete(req, STATUS_DEVICE_NOT_CONNECTED);
+    c->pkn = 0;
+    SetOut(21, 0);
+    return TRUE;
+}
+
+static VOID ControlLoop(PFDO_CTX c)
+{
+    BOOLEAN up = TRUE, pending = FALSE; ULONGLONG offAt = 0; ULONG lastTraffic = 0, fails = 0;
+    for (;;) {
+        LARGE_INTEGER to; ULONG force = 0; BOOLEAN want = TRUE; ULONGLONG t0;
+        BOOLEAN off = c->dispOff != 0;
+        to.QuadPart = -10000LL * (off ? 5000 : 2000);
+        /* screen off and nothing left to do: sleep until the display or the charger changes */
+        KeWaitForSingleObject(&c->ctl, Executive, KernelMode, FALSE, (off && !up && !pending) ? NULL : &to);
+        off = c->dispOff != 0;
+        if (!off) { offAt = 0; force = Param(L"Force", 0); if (force == 1) want = FALSE; }
+        else {
+            ULONGLONG now = KeQueryInterruptTime(); ULONG tr = c->cntTx + c->cntAcl;
+            if (!offAt) { offAt = now; lastTraffic = tr; }
+            if (!Param(L"StandbyOff", 0) || (!c->onBatt && !Param(L"OnAc", 0))) want = TRUE;
+            else if (!up) want = FALSE;
+            else if (now - offAt >= (ULONGLONG)Param(L"OffDelaySec", 30) * 10000000ULL) {
+                if (tr - lastTraffic > 600) { FLog("standby: busy (%lu packets), radio stays on", tr - lastTraffic); offAt = now; lastTraffic = tr; }
+                else want = FALSE;
+            }
+        }
+        t0 = KeQueryInterruptTime();
+        if (!want && (up || pending)) {
+            BOOLEAN ok = RadioDown(c);
+            if (ok && c->lingering) FLog("a sleeping program still holds the old device: chip off anyway");
+            if (ok || !pending) FLog(ok ? "radio off in %lu ms" : "Windows still holds the radio after %lu ms", (ULONG)((KeQueryInterruptTime() - t0) / 10000));
+            up = FALSE; pending = !ok; fails = 0;
+        } else if (!want) fails = 0;
+        else if (!up && fails < 3) {
+            if (pending) {                               /* half way down: finish that first */
+                if (!RadioDown(c)) { FLog("still waiting for Windows to let go"); continue; }
+                pending = FALSE;
+            }
+            if (c->lingering) {                          /* the same device id may only come back when the old one is gone */
+                LARGE_INTEGER w; w.QuadPart = -10000LL * 20000;
+                if (KeWaitForSingleObject(&c->childGone, Executive, KernelMode, FALSE, &w) != STATUS_SUCCESS) { FLog("wake: old device still held after 20 s"); continue; }
+                c->lingering = FALSE; FLog("wake: old device let go after %lu ms", (ULONG)((KeQueryInterruptTime() - t0) / 10000));
+            }
+            up = RadioUp(c);
+            if (!up) fails++;
+            FLog("radio %s in %lu ms, child %d", up ? "on" : "FAILED to start", (ULONG)((KeQueryInterruptTime() - t0) / 10000), c->childAdded);
+        }
+    }
+}
+
+static KSTART_ROUTINE BtThread;
+static VOID BtThread(PVOID ctx)
+{
+    static const GUID disp = { 0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 } };
+    static const GUID acdc = { 0x5d3e9a59, 0xe9d5, 0x4b00, { 0xa6, 0xbd, 0xff, 0x34, 0xff, 0x51, 0x65, 0x48 } };
+    PFDO_CTX c = (PFDO_CTX)ctx;
+    GetBdAddr(c);
+    if (RadioUp(c)) {
+        PoRegisterPowerSettingCallback(NULL, &disp, PowerSetting, c, &c->cbDisp);
+        PoRegisterPowerSettingCallback(NULL, &acdc, PowerSetting, c, &c->cbAc);
+        ControlLoop(c);             /* never returns */
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -1205,6 +1374,8 @@ NTSTATUS PwrDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     st = WdfSpinLockCreate(&a, &c->txLock); if (!NT_SUCCESS(st)) return st;
     st = WdfSpinLockCreate(&a, &c->parseLock); if (!NT_SUCCESS(st)) return st;
     KeInitializeEvent(&c->wakeAck, NotificationEvent, FALSE);
+    KeInitializeEvent(&c->childGone, NotificationEvent, FALSE); KeInitializeEvent(&c->childDead, NotificationEvent, FALSE);
+    KeInitializeEvent(&c->ctl, SynchronizationEvent, FALSE);
     c->ibsAwake = TRUE;
     {
         WDF_WORKITEM_CONFIG wc; WDF_OBJECT_ATTRIBUTES wa;
