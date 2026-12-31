@@ -15,6 +15,7 @@
  * Register access: 8-bit register, 16-bit value, big endian on the wire.
  */
 #include "elish_hw.h"
+BOOLEAN elish_flag(const char *name);
 
 #define TLMM_WEST_PHYS      0x0F100000ULL
 #define TLMM_SOUTH_PHYS     0x0F500000ULL
@@ -257,15 +258,15 @@ static u32 aw_reg_to_db(u16 r)
     return ((u32)(r >> 6) * AW_VOL_STEP) + (r & 0x3fu);
 }
 
-/* pipa (12 Dec): the right-hand pair (pr, sl on QUP0 SE1) crackles above ~68 % on the Windows
- * slider while the left pair is clean to 100 %.  Their profiles are identical, so cap the right pair's
- * level at the 68 % point: Windows ~-5.6 dB + the 3 dB driver ceiling = 69 eighths of a dB. */
-#define PIPA_RIGHT_MIN_ATTEN 69u
+/* pipa (29 Dec): 0 dB in Windows = 0 dB at the amp, as in the 13 Dec build that was lost when this source
+ * (0x0006) was used again on 27 Dec: no 3 dB ceiling, no profile offset, no fixed cap on the right pair.
+ * Optional per-amp limit for tests: file pipa-audio\\cap_pr (sl, pl, sr) with a number in 1/8 dB, read at every
+ * start of playback; 720 = silent. */
+static u32 g_cap[PIPA_NUM_AMPS];
 
 static BOOLEAN aw_set_volume(u32 idx, u32 atten)
 {
-    if (g_amps[idx].bus == 0 && atten < PIPA_RIGHT_MIN_ATTEN) atten = PIPA_RIGHT_MIN_ATTEN;
-    u32 v = atten + g_init_vol[idx];
+    u32 v = atten < g_cap[idx] ? g_cap[idx] : atten;
     if (v > AW_MUTE_VOL) v = AW_MUTE_VOL;
     return aw_update(idx, AW_SYSCTRL2, AW_VOL_MASK, aw_db_to_reg(v));
 }
@@ -299,6 +300,46 @@ static const u8 *acf_profile_regs(const u8 *acf, u32 sz, u16 channel, u32 *pairs
     return NULL;
 }
 
+static s32 aw_sext10(u32 v) { v &= 0x3ffu; return (v & 0x200u) ? (s32)v - 1024 : (s32)v; }
+
+/* Factory trim of this very chip: current and voltage sense gain -> VCALB; then bypass the amp's DSP if
+ * flag_dspby is there (it is, since 13 Dec). */
+static void aw_calibrate(u32 idx)
+{
+    u16 ih = 0, vh = 0, il = 0, vl = 0, ctrl = 0;
+    s32 ic, vc;
+    u32 vcalb = 0;
+    BOOLEAN ok = aw_read(idx, 0x78, &ih);
+    ok = aw_read(idx, 0x79, &vh) && ok;
+    ok = aw_read(idx, 0x7C, &il) && ok;
+    ok = aw_read(idx, 0x7D, &vl) && ok;
+    ic = aw_sext10(ih & il) + 1000;
+    vc = aw_sext10(vh & vl) + 1000;
+    if (ok && vc > 0) {
+        vcalb = (u32)((ic * 8192) / vc) & 0xffffu;
+        aw_write(idx, 0x50, (u16)vcalb);
+    }
+    if (elish_flag("flag_dspby") && aw_read(idx, AW_SYSCTRL, &ctrl)) aw_write(idx, AW_SYSCTRL, (u16)(ctrl | 0x0400u));
+    aw_read(idx, AW_SYSCTRL, &ctrl);
+    elish_log("aw88261: %s: ic=%d vc=%d vcalb=%04x ctrl=%04x\n", g_amps[idx].name, ic, vc, vcalb, ctrl);
+}
+
+static void aw_read_caps(void)
+{
+    static const char *const f[PIPA_NUM_AMPS] = { "cap_pr", "cap_sl", "cap_pl", "cap_sr" };
+    for (u32 i = 0; i < PIPA_NUM_AMPS; i++) {
+        u32 sz = 0, v = 0;
+        u8 *b = elish_load_fw(f[i], &sz);
+        if (b) {
+            for (u32 k = 0; k < sz && k < 4 && b[k] >= '0' && b[k] <= '9'; k++) v = v * 10 + (b[k] - '0');
+            elish_free_fw(b);
+        }
+        if (v > AW_MUTE_VOL) v = AW_MUTE_VOL;
+        if (v != g_cap[i]) elish_log("aw88261: %s: limit %u/8 dB\n", g_amps[i].name, v);
+        g_cap[i] = v;
+    }
+}
+
 static BOOLEAN aw_load_profile(u32 idx, const u8 *acf, u32 acf_sz)
 {
     u32 n = 0;
@@ -313,20 +354,11 @@ static BOOLEAN aw_load_profile(u32 idx, const u8 *acf, u32 acf_sz)
     for (u32 i = 0; i < n; i++) {
         u8 reg = p[i * 4];
         u16 val = (u16)(p[i * 4 + 2] | (p[i * 4 + 3] << 8));
-        switch (reg) {   /* the registers Linux aw88261_dev_reg_update writes */
-        case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07:
-        case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x20: case 0x21: case 0x22:
-        case 0x23: case 0x60: case 0x61:
-            break;
-        default:
-            continue;
-        }
         if (reg == AW_ID || reg == AW_SYSST || reg == AW_SYSINT || reg == 0x20 || reg == 0x21 || reg == 0x22 || reg == 0x23)
             continue;                            /* read-only status registers */
-        if (reg == AW_SYSCTRL)  val = 0x3240;    /* pipa: 0b0011_0010_0100_0000 */
-        if (reg == AW_I2SCTRL1) val = 0x04E8;    /* pipa: 0b000_01_00_11_10_1000 */
-        if (reg == AW_I2SCTRL2) val = (u16)(0x5000u | (g_amps[idx].rx_slot << 4) | g_amps[idx].rx_slot);   /* pipa: TDM, rx slot */
-        if (reg == AW_I2SCTRL3) val = 0x00F6;
+        /* every other register goes in as the profile has it (13 Dec build: 57 registers, was 12) */
+        if (reg == AW_SYSCTRL)  val = 0x3240 | AW_ULS_HMUTE | AW_HMUTE | AW_AMPPD | AW_PWDN;   /* stay off while loading */
+        if (reg == AW_I2SCTRL2) val = (u16)(0x5000u | (idx << 8) | (g_amps[idx].rx_slot << 4) | g_amps[idx].rx_slot);   /* pipa: TDM, tx + rx slot */
         if (reg == AW_SYSCTRL2) g_init_vol[idx] = (u16)aw_reg_to_db(val & AW_VOL_MASK);
         if (!aw_write(idx, reg, val)) {
             elish_log("aw88261: %s: write reg 0x%02x failed\n", g_amps[idx].name, reg);
@@ -336,6 +368,7 @@ static BOOLEAN aw_load_profile(u32 idx, const u8 *acf, u32 acf_sz)
     }
     elish_log("aw88261: %s: profile written (%u registers, init volume %u/8 dB, slot %u)\n",
               g_amps[idx].name, written, g_init_vol[idx], g_amps[idx].rx_slot);
+    aw_calibrate(idx);
     /* Linux dev_init: clear int, uls hmute, mute, amppd, pwdn */
     u16 dummy;
     aw_read(idx, AW_SYSINT, &dummy);
@@ -422,6 +455,7 @@ BOOLEAN elish_speaker_start(void)
     u32 started = 0;
     if (!g_output_ready) return FALSE;
     if (g_output_on) return TRUE;
+    aw_read_caps();
     for (u32 i = 0; i < PIPA_NUM_AMPS; i++) {
         u16 st = 0;
         u32 t;

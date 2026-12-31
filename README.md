@@ -6,7 +6,7 @@ Bring-up notes, patches and tooling for running **Windows 11 Pro ARM64** on the
 [WOA-Project Kona BSP](https://github.com/WOA-Project/windows_silicon_qcom_kona).
 
 > ⚠️ Experimental. Works as a daily desktop on the author's tablet: touch, Wi-Fi, Bluetooth, GPU, sound, front camera, sensors,
-> video decoding, HDMI over USB-C and 15 W charging. Rear camera, sound over HDMI and charging above 15 W do not work, and standby
+> video decoding, HDMI over USB-C with sound, wireless display and 15 W charging. Rear camera and charging above 15 W do not work, and standby
 > still uses too much power. Everything here can brick your device if misused. Back up all partitions first, and prefer
 > `fastboot boot` over flashing.
 
@@ -37,8 +37,9 @@ State of the author's tablet. 🔒 = included in the test release v2026.12.30, b
 | Bluetooth (QCA6390, UART) | ✅ set up by [`drivers/pipapwr`](drivers/pipapwr). **Range fixed on 28 Dec**: the antenna switch supply L16A was off, see [`docs/WIFI_BLUETOOTH.md`](docs/WIFI_BLUETOOTH.md) |
 | USB-C: mouse, keyboard, hub | ✅ the port supplies 5 V 🔒 |
 | USB-C: tablet connected to a PC | ✅ file access from the PC, automatic switching between PC, accessories and charger 🔒. Measured at USB 2 speed only |
-| USB-C: HDMI / DisplayPort | ✅ desktop on a TV through a USB-C hub: 1080p at 60 Hz, 4K at 30 Hz, plug either way round, back by itself after replugging and standby 🔒 (needs the USB-C driver). Tested with one hub and one TV. No sound on the TV yet |
-| **GPU (Adreno 650)** | ✅ Direct3D 11 for ARM64, x64 and 32-bit apps, OpenGL 4.6 (OpenGL and 32-bit checked with small test programs only), 🚧 Direct3D 12 (basic test only). Smooth 120 Hz desktop, brightness, sleep/wake, all orientations. Driver 1.0.0.126, source in [`gpu/a650/`](gpu/a650) |
+| USB-C: HDMI / DisplayPort | ✅ desktop on a TV through a USB-C hub: 1080p at 60 Hz, 4K at 30 Hz, plug either way round, back by itself after replugging and standby 🔒 (needs the USB-C driver). Sound on the TV as a second output. Tested with one hub and one TV |
+| Wireless display (Miracast) | ✅ Win + K, tested with a Windows PC as the receiver, with some delay and a low frame rate; not tested with a TV. Needs `ForceEnableDWMClone` = 1 (DWORD) under `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers` and a restart |
+| **GPU (Adreno 650)** | ✅ Direct3D 11 for ARM64, x64 and 32-bit apps, OpenGL 4.6 (OpenGL and 32-bit checked with small test programs only), 🚧 Direct3D 12 (basic test only). Smooth 120 Hz desktop, brightness, sleep/wake, all orientations. Driver 1.0.0.127, source in [`gpu/a650/`](gpu/a650) |
 | Video decoding (Venus) | ✅ H.264, HEVC and VP9 up to 4K in tests, 1080p60 VP9 in Edge with some dropped frames 🔒. No AV1 (not supported by the chip); 10-bit VP9 untested |
 | **Speakers** (4× AW88261 via ADSP, TDM) | ✅ own driver [`drivers/pipa-audio`](drivers/pipa-audio), based on lgs3137's elish audio driver (BSD-2-Clause-Patent). The right side crackles above about 70 % volume. See [`docs/AUDIO.md`](docs/AUDIO.md) |
 | Microphone | ✅ main microphone, mono 🔒 |
@@ -47,7 +48,7 @@ State of the author's tablet. 🔒 = included in the test release v2026.12.30, b
 | CPU frequency scaling | ✅ own governor [`drivers/pipadvfs`](drivers/pipadvfs) |
 | Charging | ✅ up to 15 W (5 V 3 A) from a Type-C 3 A charger 🔒. The release is set to 10 W; `MaxMa` = 3000 under `Services\pipachg\Parameters` gives 15 W. A long 15 W charge from a low battery is untested |
 | Modern standby | 🚧 sleeps and wakes. About 0.36 W measured with the Wi-Fi and Bluetooth chips switched off in standby 🔒, about 0.45-0.5 W with only Wi-Fi off. The whole chip does not reach its deepest sleep yet. See [`docs/STANDBY.md`](docs/STANDBY.md) |
-| Rear camera, charging above 15 W (USB-PD / charge pump), Miracast | ⏳ not working |
+| Rear camera, charging above 15 W (USB-PD / charge pump) | ⏳ not working |
 | **Ubuntu 26.04 dual boot** | ✅ GRUB menu on the ESP (no PC needed to switch), GPU-accelerated Linux, Wi-Fi, Bluetooth, speakers. See [`docs/LINUX_DUALBOOT.md`](docs/LINUX_DUALBOOT.md) |
 
 Details: [`docs/STATUS_LOG.md`](docs/STATUS_LOG.md) · PEP debugging: [`docs/PEP_FINDINGS.md`](docs/PEP_FINDINGS.md) · Plan: [`docs/ROADMAP.md`](docs/ROADMAP.md) · UEFI build: [`uefi/BUILD.md`](uefi/BUILD.md)

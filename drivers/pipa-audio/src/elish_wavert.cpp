@@ -119,7 +119,8 @@ void __cdecl operator delete(void *p, SIZE_T) noexcept
 }
 
 /* ---- Shared Volume/Mute State ---- */
-static LONG g_master_vol_db = -16 * 65536; /* -16 dB default */
+static LONG g_master_vol_db = 0;   /* pipa: Windows changes the volume in software and only writes this value back
+                                     * once, so it is the permanent hardware level (13 Dec build had 0 as well) */
 static BOOL g_master_mute   = FALSE;
 
 /* ---- WaveRT Stream ---- */
@@ -129,13 +130,16 @@ class CElishWaveRTStream : public IMiniportWaveRTStream, public CUnknown
     u32      m_buf_size;
     KSSTATE  m_state;
     BOOLEAN  m_capture;
+    BOOLEAN  m_tv;        /* pipa: DisplayPort instead of the speakers */
+
+    void Stop() { if (m_tv) pipa_dp_stop(); else if (m_capture) elish_sound_stop_capture(); else elish_sound_stop_playback(); }
 
 public:
     DECLARE_STD_UNKNOWN();
-    CElishWaveRTStream(PUNKNOWN outer, BOOLEAN capture = FALSE) : CUnknown(outer), m_buf(NULL), m_buf_size(0), m_state(KSSTATE_STOP), m_capture(capture) {}
+    CElishWaveRTStream(PUNKNOWN outer, BOOLEAN capture = FALSE, BOOLEAN tv = FALSE) : CUnknown(outer), m_buf(NULL), m_buf_size(0), m_state(KSSTATE_STOP), m_capture(capture), m_tv(tv) {}
     ~CElishWaveRTStream()
     {
-        if (m_capture) elish_sound_stop_capture(); else elish_sound_stop_playback();
+        Stop();
         if (m_buf) { ExFreePoolWithTag(m_buf, ELISH_TAG); m_buf = NULL; }
     }
 
@@ -167,7 +171,7 @@ public:
     STDMETHODIMP_(VOID) FreeAudioBuffer(_In_opt_ PMDL AudioBufferMdl, _In_ ULONG BufferSize) override
     {
         UNREFERENCED_PARAMETER(BufferSize);
-        if (m_capture) elish_sound_stop_capture(); else elish_sound_stop_playback();
+        Stop();
         if (AudioBufferMdl) IoFreeMdl(AudioBufferMdl);
         if (m_buf) { ExFreePoolWithTag(m_buf, ELISH_TAG); m_buf = NULL; m_buf_size = 0; }
     }
@@ -201,10 +205,10 @@ public:
     {
         if (State == KSSTATE_RUN && m_state != KSSTATE_RUN) {
             if (!m_buf || !m_buf_size) return STATUS_INVALID_DEVICE_STATE;
-            BOOLEAN ok = m_capture ? elish_sound_start_capture(m_buf, m_buf_size) : elish_sound_start_playback(m_buf, m_buf_size);
+            BOOLEAN ok = m_tv ? pipa_dp_start(m_buf, m_buf_size) : m_capture ? elish_sound_start_capture(m_buf, m_buf_size) : elish_sound_start_playback(m_buf, m_buf_size);
             if (!ok) return STATUS_UNSUCCESSFUL;
         } else if (State != KSSTATE_RUN && m_state == KSSTATE_RUN) {
-            if (m_capture) elish_sound_stop_capture(); else elish_sound_stop_playback();
+            Stop();
         }
         m_state = State;
         return STATUS_SUCCESS;
@@ -217,7 +221,7 @@ public:
             Position->PlayOffset = pos;
             Position->WriteOffset = pos;
         } else {
-            u64 pos = elish_sound_get_position();
+            u64 pos = m_tv ? pipa_dp_position() : elish_sound_get_position();
             Position->PlayOffset = pos;
             Position->WriteOffset = m_buf_size ? ((pos + 3840) % m_buf_size) : 0;
         }
@@ -291,9 +295,10 @@ static PCFILTER_DESCRIPTOR g_WaveFilterDesc = {
 
 class CElishWaveRT : public IMiniportWaveRT, public CUnknown
 {
+    BOOLEAN m_tv;
 public:
     DECLARE_STD_UNKNOWN();
-    CElishWaveRT(PUNKNOWN outer) : CUnknown(outer) {}
+    CElishWaveRT(PUNKNOWN outer, BOOLEAN tv = FALSE) : CUnknown(outer), m_tv(tv) {}
     ~CElishWaveRT() {}
 
     STDMETHODIMP_(NTSTATUS) GetDescription(_Out_ PPCFILTER_DESCRIPTOR *Description) override
@@ -344,7 +349,7 @@ public:
         UNREFERENCED_PARAMETER(Pin);
         UNREFERENCED_PARAMETER(DataFormat);
         if (Capture) return STATUS_NOT_SUPPORTED;
-        CElishWaveRTStream *s = new CElishWaveRTStream(NULL);
+        CElishWaveRTStream *s = new CElishWaveRTStream(NULL, FALSE, m_tv);
         if (!s) return STATUS_INSUFFICIENT_RESOURCES;
         s->AddRef();
         *Stream = (PMINIPORTWAVERTSTREAM)s;
@@ -704,11 +709,129 @@ STDMETHODIMP CElishCapTopology::NonDelegatingQueryInterface(REFIID riid, PVOID *
     return STATUS_INVALID_PARAMETER;
 }
 
+/* ---- pipa: TV output (DisplayPort over USB-C) ---- */
+static PPORTEVENTS g_tv_events;    /* set while the TV topology filter exists */
+#define TV_JACK_PIN 1u
+
+static ULONG JackPin(_In_ PPCPROPERTY_REQUEST req)
+{
+    /* the pin id follows the KSPROPERTY header; PortCls hands over what comes after it */
+    return req->InstanceSize >= sizeof(ULONG) ? *(PULONG)req->Instance : TV_JACK_PIN;
+}
+
+static NTSTATUS PropTvJackHandler(_In_ PPCPROPERTY_REQUEST req)
+{
+    if (!(req->Verb & KSPROPERTY_TYPE_GET)) return STATUS_INVALID_DEVICE_REQUEST;
+    if (JackPin(req) != TV_JACK_PIN) return STATUS_INVALID_PARAMETER;
+    BOOLEAN two = req->PropertyItem->Id == KSPROPERTY_JACK_DESCRIPTION2;
+    ULONG needed = sizeof(KSMULTIPLE_ITEM) + (two ? sizeof(KSJACK_DESCRIPTION2) : sizeof(KSJACK_DESCRIPTION));
+    if (req->ValueSize == 0) { req->ValueSize = needed; return STATUS_BUFFER_OVERFLOW; }
+    if (req->ValueSize < needed) { req->ValueSize = needed; return STATUS_BUFFER_TOO_SMALL; }
+    PKSMULTIPLE_ITEM mi = (PKSMULTIPLE_ITEM)req->Value;
+    mi->Size = needed; mi->Count = 1;
+    if (two) {
+        PKSJACK_DESCRIPTION2 j = (PKSJACK_DESCRIPTION2)(mi + 1);
+        j->DeviceStateInfo = 0; j->JackCapabilities = JACKDESC2_PRESENCE_DETECT_CAPABILITY;
+    } else {
+        PKSJACK_DESCRIPTION j = (PKSJACK_DESCRIPTION)(mi + 1);
+        RtlZeroMemory(j, sizeof(*j));
+        j->ChannelMapping = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+        j->ConnectionType = eConnTypeOtherDigital;
+        j->GeoLocation = eGeoLocHDMI; j->GenLocation = eGenLocPrimaryBox; j->PortConnection = ePortConnJack;
+        j->IsConnected = pipa_dp_connected();
+    }
+    req->ValueSize = needed;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS EventTvJack(_In_ PPCEVENT_REQUEST req)
+{
+    if (req->Verb == PCEVENT_VERB_SUPPORT) return STATUS_SUCCESS;
+    if (req->Verb == PCEVENT_VERB_ADD) {
+        if (!g_tv_events || !req->EventEntry) return STATUS_UNSUCCESSFUL;
+        g_tv_events->AddEventToEventList(req->EventEntry);
+    }
+    return STATUS_SUCCESS;      /* removal is done by the port driver */
+}
+
+extern "C" void pipa_dp_jack_changed(void)
+{
+    static GUID set = { STATIC_KSEVENTSETID_PinCapsChange };
+    elish_log("tv: sound output is now %s\n", pipa_dp_connected() ? "there" : "away");
+    if (g_tv_events) g_tv_events->GenerateEventList(&set, KSEVENT_PINCAPS_JACKINFOCHANGE, TRUE, TV_JACK_PIN, FALSE, 0);
+}
+
+static PCPROPERTY_ITEM g_TvTopoProps[] = {
+    { &KSPROPSETID_Jack, KSPROPERTY_JACK_DESCRIPTION,  KSPROPERTY_TYPE_GET, PropTvJackHandler },
+    { &KSPROPSETID_Jack, KSPROPERTY_JACK_DESCRIPTION2, KSPROPERTY_TYPE_GET, PropTvJackHandler }
+};
+static PCEVENT_ITEM g_TvTopoEvents[] = {
+    { &KSEVENTSETID_PinCapsChange, KSEVENT_PINCAPS_JACKINFOCHANGE, KSEVENT_TYPE_ENABLE | KSEVENT_TYPE_BASICSUPPORT, EventTvJack }
+};
+static PCAUTOMATION_TABLE g_TvTopoAuto = { sizeof(PCPROPERTY_ITEM), 2, g_TvTopoProps, 0, 0, NULL, sizeof(PCEVENT_ITEM), 1, g_TvTopoEvents };
+static PCPIN_DESCRIPTOR g_TvTopoPins[] = {
+    { 0, 0, 0, NULL, { 0, NULL, 0, NULL, 1, g_BridgeDataRangePtrs, KSPIN_DATAFLOW_IN,  KSPIN_COMMUNICATION_NONE, &KSCATEGORY_AUDIO, NULL, 0 } },
+    { 0, 0, 0, NULL, { 0, NULL, 0, NULL, 1, g_BridgeDataRangePtrs, KSPIN_DATAFLOW_OUT, KSPIN_COMMUNICATION_NONE, &KSNODETYPE_HDMI_INTERFACE, NULL, 0 } }
+};
+static PCCONNECTION_DESCRIPTOR g_TvTopoConns[] = { { PCFILTER_NODE, 0, PCFILTER_NODE, 1 } };
+static PCFILTER_DESCRIPTOR g_TvTopoFilterDesc = { 0, &g_TvTopoAuto, sizeof(PCPIN_DESCRIPTOR), 2, g_TvTopoPins, sizeof(PCNODE_DESCRIPTOR), 0, NULL, 1, g_TvTopoConns, 0, NULL };
+
+class CPipaTvTopology : public IMiniportTopology, public CUnknown
+{
+public:
+    DECLARE_STD_UNKNOWN();
+    CPipaTvTopology(PUNKNOWN outer) : CUnknown(outer) {}
+    ~CPipaTvTopology() { g_tv_events = NULL; }
+    STDMETHODIMP_(NTSTATUS) GetDescription(_Out_ PPCFILTER_DESCRIPTOR *Description) override { *Description = &g_TvTopoFilterDesc; return STATUS_SUCCESS; }
+    STDMETHODIMP_(NTSTATUS) DataRangeIntersection(_In_ ULONG, _In_ PKSDATARANGE, _In_ PKSDATARANGE, _In_ ULONG, _Out_writes_bytes_to_opt_(OutputBufferLength, *ResultantFormatLength) PVOID, _Out_ PULONG) override { return STATUS_NOT_IMPLEMENTED; }
+    STDMETHODIMP_(NTSTATUS) Init(_In_ PUNKNOWN, _In_ PRESOURCELIST, _In_ PPORTTOPOLOGY Port) override
+    {
+        PPORTEVENTS e = NULL;
+        if (NT_SUCCESS(Port->QueryInterface(IID_IPortEvents, (PVOID *)&e))) { e->Release(); g_tv_events = e; }   /* the port owns us: a reference would keep both alive for ever */
+        return STATUS_SUCCESS;
+    }
+};
+
+STDMETHODIMP CPipaTvTopology::NonDelegatingQueryInterface(REFIID riid, PVOID *ppv)
+{
+    if (IsEqualGUIDAligned(riid, IID_IUnknown) || IsEqualGUIDAligned(riid, IID_IMiniport) || IsEqualGUIDAligned(riid, IID_IMiniportTopology)) {
+        *ppv = (PVOID)(IMiniportTopology *)this;
+        AddRef();
+        return STATUS_SUCCESS;
+    }
+    *ppv = NULL;
+    return STATUS_INVALID_PARAMETER;
+}
+
+/* off unless System32\drivers\pipa-audio\flag_tv exists and is not empty; a failure leaves speakers and microphone alone */
+static void StartTv(_In_ PDEVICE_OBJECT DeviceObject, _In_ PRESOURCELIST ResourceList)
+{
+    if (!elish_flag("flag_tv")) return;
+    PPORT wp = NULL, tp = NULL; NTSTATUS st = PcNewPort(&wp, CLSID_PortWaveRT);
+    if (NT_SUCCESS(st)) st = PcNewPort(&tp, CLSID_PortTopology);
+    if (NT_SUCCESS(st)) {
+        CElishWaveRT *w = new CElishWaveRT(NULL, TRUE); CPipaTvTopology *t = new CPipaTvTopology(NULL);
+        if (w) w->AddRef();
+        if (t) t->AddRef();
+        st = w && t ? wp->Init(DeviceObject, NULL, (PMINIPORT)(IMiniportWaveRT *)w, NULL, ResourceList) : STATUS_INSUFFICIENT_RESOURCES;
+        if (NT_SUCCESS(st)) st = tp->Init(DeviceObject, NULL, (PMINIPORT)(IMiniportTopology *)t, NULL, ResourceList);
+        if (NT_SUCCESS(st)) pipa_dp_init();
+        if (NT_SUCCESS(st)) st = PcRegisterSubdevice(DeviceObject, (PWSTR)L"WaveTv", wp);
+        if (NT_SUCCESS(st)) st = PcRegisterSubdevice(DeviceObject, (PWSTR)L"TopologyTv", tp);
+        if (NT_SUCCESS(st)) st = PcRegisterPhysicalConnection(DeviceObject, (PUNKNOWN)wp, 1, (PUNKNOWN)tp, 0);
+        if (w) w->Release();
+        if (t) t->Release();
+    }
+    if (wp) wp->Release();
+    if (tp) tp->Release();
+    elish_log("wavert: TV output st=0x%x\n", (u32)st);
+}
+
 /* ---- PortCls Adapter Lifecycle ---- */
 static NTSTATUS StartDevice(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp, _In_ PRESOURCELIST ResourceList)
 {
     UNREFERENCED_PARAMETER(Irp);
-    elish_log("=== pipa audio (Xiaomi Pad 6) WaveRT StartDevice, build 0x0006 ===\n");
+    elish_log("=== pipa audio (Xiaomi Pad 6) WaveRT StartDevice, build 0x0007 ===\n");
     if (!elish_sound_open_async()) {
         elish_log("wavert: elish_sound_open_async FAILED\n");
         return STATUS_DEVICE_HARDWARE_ERROR;
@@ -776,6 +899,7 @@ static NTSTATUS StartDevice(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp, _In
         if (pCapTopoPort) pCapTopoPort->Release();
         elish_log("wavert: Capture subdevice reg st=0x%x\n", (u32)cst);
     }
+    if (NT_SUCCESS(st)) StartTv(DeviceObject, ResourceList);
     elish_log("wavert: StartDevice complete st=0x%x\n", (u32)st);
     return st;
 
@@ -789,7 +913,7 @@ fail:
 
 static NTSTATUS AddDevice(_In_ PDRIVER_OBJECT DriverObject, _In_ PDEVICE_OBJECT PhysicalDeviceObject)
 {
-    return PcAddAdapterDevice(DriverObject, PhysicalDeviceObject, StartDevice, 4, 0);
+    return PcAddAdapterDevice(DriverObject, PhysicalDeviceObject, StartDevice, 6, 0);
 }
 
 static PDRIVER_DISPATCH g_orig_pnp = NULL;
@@ -803,9 +927,11 @@ static NTSTATUS ElishPnpDispatch(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp
     return g_orig_pnp(DeviceObject, Irp);
 }
 
+extern "C" PDRIVER_OBJECT g_elish_driver;
 extern "C" NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
     elish_log_init();
+    g_elish_driver = DriverObject;
     NTSTATUS st = PcInitializeAdapterDriver(DriverObject, RegistryPath, AddDevice);
     if (NT_SUCCESS(st)) {
         g_orig_pnp = DriverObject->MajorFunction[IRP_MJ_PNP];

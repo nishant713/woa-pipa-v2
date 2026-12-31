@@ -116,6 +116,17 @@ BOOLEAN elish_sound_start_capture(u8 *cyclic_buf, u32 cyclic_size);
 void    elish_sound_stop_capture(void);
 u64     elish_sound_get_capture_position(void);
 
+/* pipa: sound on the TV (pipa_dpaudio.c) */
+void    pipa_dp_init(void);
+void    pipa_dp_close(void);
+void    pipa_dp_tick(void);
+BOOLEAN pipa_dp_event(u32 op, u32 tok, const u32 *pay);
+BOOLEAN pipa_dp_start(u8 *cyclic_buf, u32 cyclic_size);
+void    pipa_dp_stop(void);
+u64     pipa_dp_position(void);
+BOOLEAN pipa_dp_connected(void);
+BOOLEAN elish_flag(const char *name);
+
 #ifdef __cplusplus
 }
 #endif

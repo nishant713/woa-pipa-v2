@@ -4,7 +4,17 @@
  */
 #include "elish_hw.h"
 
-#define ELISH_MIC_BRINGUP 0   /* pipa: speakers first; the WCD9380 mic path comes later */
+/* pipa (29 Dec): threads hold a reference on the driver. With PsCreateSystemThread, disabling the device
+ * unloaded the code under the watch thread (bugcheck 0xCE, dump 122926-15078-01). */
+PDRIVER_OBJECT g_elish_driver;
+
+/* pipa (28 Dec): microphones on demand.  pipa's Android mixer_paths.xml uses the same two inputs as elish:
+ * main-mic = WCD938x ADC1, top-mic = ADC4 / INP5.  Nothing is touched at start-up: the codec, LPASS votes,
+ * clocks and the ADSP stream come up when an app starts recording and go away MIC_IDLE_MS after it stops,
+ * because the elish always-on bring-up would keep LPASS awake in standby.
+ * Off unless System32\\drivers\\pipa-audio\\flag_mic exists (any content, not empty). */
+#define MIC_IDLE_MS 3000
+#define ELISH_MIC_LOG 1
 #define ELISH_DEBUG_LOG   0
 
 #define TLMM_WEST_PHYS      0x0F100000ULL
@@ -199,6 +209,7 @@ static BOOLEAN asm_events(u8 svc, u16 port, u32 op, u32 tok, const u32 *pay, u32
     UNREFERENCED_PARAMETER(pay);
     UNREFERENCED_PARAMETER(len);
     if (svc != APR_SVC_ASM) return FALSE;
+    if (pipa_dp_event(op, tok, pay)) return TRUE;
     if ((op == ASM_EVT_WR_DONE_V2 || op == APR_BASIC_RSP) && (tok & WRITE_TOKEN)) {
         InterlockedIncrement(&g_written_done);
         InterlockedOr(&g_returned_mask, (LONG)(1u << (tok & 31u)));
@@ -390,7 +401,7 @@ static BOOLEAN stream_open_hw(void)
 #define SWR_SIZE                0x2000u
 #define LPASS_TLMM_SIZE         0x10000u
 
-static u32 g_mic_h_macro, g_mic_h_dcodec;
+static u32 g_mic_h_macro, g_mic_h_dcodec, g_mic_h_avt;
 
 static BOOLEAN mic_flag_exists(void)
 {
@@ -466,10 +477,13 @@ static void elish_mic_stage1_probe(void)
     #pragma pack(pop)
     ELISH_APR_ANSWER ans;
     u32 h_macro = 0, h_dcodec = 0;
+    BOOLEAN vote_ok[2] = { FALSE, FALSE };
 
     vote.block_id = AFE_HW_MACRO_BLOCK;
     if (elish_adsp_apr(APR_SVC_AFE, 0, 0, AFE_CMD_HW_VOTE, &vote, sizeof(vote), 1000, &ans)) {
         h_macro = ans.words[0];
+        vote_ok[0] = (ans.opcode == 0x000100F5u);
+        if (!vote_ok[0]) h_macro = 0;
         g_mic_h_macro = h_macro;
         elish_log("mic-probe: MACRO vote rsp op=0x%x handle=0x%x\n", ans.opcode, h_macro);
     } else {
@@ -478,16 +492,23 @@ static void elish_mic_stage1_probe(void)
 
     vote.block_id = 2u; /* AFE_HW_AVTIMER_BLOCK */
     if (elish_adsp_apr(APR_SVC_AFE, 0, 0, AFE_CMD_HW_VOTE, &vote, sizeof(vote), 1000, &ans)) {
+        g_mic_h_avt = ans.words[0];
         elish_log("mic-probe: AVTIMER vote rsp op=0x%x handle=0x%x\n", ans.opcode, ans.words[0]);
     }
     vote.block_id = AFE_HW_DCODEC_BLOCK;
     if (elish_adsp_apr(APR_SVC_AFE, 0, 0, AFE_CMD_HW_VOTE, &vote, sizeof(vote), 1000, &ans)) {
         h_dcodec = ans.words[0];
+        vote_ok[1] = (ans.opcode == 0x000100F5u);
+        if (!vote_ok[1]) h_dcodec = 0;
         g_mic_h_dcodec = h_dcodec;
         elish_log("mic-probe: DCODEC vote rsp op=0x%x handle=0x%x\n", ans.opcode, h_dcodec);
     } else {
         elish_log("mic-probe: DCODEC vote TIMEOUT\n");
     }
+
+    /* pipa: the macro registers below hang the bus when LPASS is not voted on: both votes must have
+     * returned a handle (0x100F5), a refusal comes back as a basic response. */
+    if (!vote_ok[0] || !vote_ok[1]) { elish_log("mic: LPASS votes missing, not touching the macros\n"); return; }
 
     /* Configure LPASS LPI TLMM pins 0..2 (TX SWR) and 3..5 (RX SWR) to func 1 */
     volatile u8 *lpi = (volatile u8 *)elish_map_io(LPASS_TLMM_PHYS, LPASS_TLMM_SIZE, FALSE);
@@ -798,7 +819,8 @@ static void elish_mic_stage1_probe(void)
     do {
         PHYSICAL_ADDRESS low = { 0 }, high, bound = { 0 };
         high.QuadPart = 0xFFFFFFFFLL;
-        g_cap_dma_va = (u8 *)MmAllocateContiguousMemorySpecifyCache(49152u, low, high, bound, MmNonCached);
+        if (!g_cap_dma_va)   /* kept between recordings */
+            g_cap_dma_va = (u8 *)MmAllocateContiguousMemorySpecifyCache(49152u, low, high, bound, MmNonCached);
         if (!g_cap_dma_va) break;
         RtlZeroMemory(g_cap_dma_va, 49152u);
         g_cap_dma_dsp_addr = (u64)MmGetPhysicalAddress(g_cap_dma_va).QuadPart | AUDIO_STREAM_BITS;
@@ -905,7 +927,7 @@ static void elish_mic_stage1_probe(void)
                                 elish_unmap_io((void *)swa, SWR_SIZE);
                             }
                         }
-#if ELISH_DEBUG_LOG
+#if ELISH_MIC_LOG
                         u32 trd[5] = { (u32)g_cap_dma_dsp_addr, (u32)(g_cap_dma_dsp_addr >> 32), g_cap_map_handle, 3840u, 0u };
                         ELISH_APR_ANSWER rans;
                         BOOLEAN got = elish_adsp_apr(APR_SVC_ASM, STREAM_PORT_CAP, READ_TOKEN | 0u, ASM_CMD_READ_V2, trd, sizeof(trd), 250, &rans);
@@ -931,6 +953,34 @@ static void elish_mic_stage1_probe(void)
     if (!g_mic_ready) elish_log("mic: capture path not ready (speakers unaffected)\n");
 
     UNREFERENCED_PARAMETER(devote);
+}
+
+/* pipa: undo everything elish_mic_stage1_probe() switched on. */
+static void mic_devote(u32 id, u32 *h)
+{
+    if (*h) { struct { u32 id, h; } d = { id, *h }; elish_adsp_apr(APR_SVC_AFE, 0, 0, AFE_CMD_HW_DEVOTE, &d, sizeof(d), 400, NULL); *h = 0; }
+}
+
+static void mic_power_down(void)
+{
+    BOOLEAN had = g_mic_h_macro || g_mic_h_dcodec || g_mic_h_avt || g_cap_mapped;
+    g_mic_ready = FALSE;
+    if (g_cap_stream_open) { apr_cmd("ASM CAP CLOSE", APR_SVC_ASM, STREAM_PORT_CAP, ASM_CMD_CLOSE, NULL, 0, 0, NULL); g_cap_stream_open = FALSE; }
+    if (g_cap_copp_open)   { apr_cmd("ADM CAP CLOSE", APR_SVC_ADM, (u16)g_cap_copp, ADM_CMD_CLOSE_V5, NULL, 0, 0, NULL); g_cap_copp_open = FALSE; }
+    if (g_cap_afe_on)      { u16 st[2] = { g_cap_port, 0 }; apr_cmd("AFE CAP STOP", APR_SVC_AFE, 0, AFE_CMD_STOP, st, sizeof(st), 0, NULL); g_cap_afe_on = FALSE; }
+    if (g_cap_mapped)      { u32 h = g_cap_map_handle; apr_cmd("ASM CAP UNMAP", APR_SVC_ASM, 0, ASM_CMD_UNMAP, &h, sizeof(h), 0, NULL); g_cap_mapped = FALSE; }
+    if (!had) return;
+    /* codec into reset first: it stops driving the SoundWire data line and drops its mic bias */
+    volatile u8 *tlmm_s = (volatile u8 *)elish_map_io(TLMM_SOUTH_PHYS, TLMM_SIZE, FALSE);
+    if (tlmm_s) { elish_wr32(tlmm_s, GPIO_IO(WCD_RST_PIN), 0u); elish_unmap_io((void *)tlmm_s, TLMM_SIZE); }
+    static const u32 clks[9] = { 0x308u, 0x307u, 0x306u, AFE_CLK_VA_CORE_2X_MCLK, AFE_CLK_VA_CORE_MCLK,
+                                 AFE_CLK_RX_CORE_NPL, AFE_CLK_RX_CORE_MCLK, AFE_CLK_TX_CORE_NPL, AFE_CLK_TX_CORE_MCLK };
+    u32 off = 0;
+    for (u32 i = 0; i < 9; i++) off += afe_set_lpass_clk(clks[i], 19200000u, 0) ? 1u : 0u;
+    mic_devote(AFE_HW_DCODEC_BLOCK, &g_mic_h_dcodec);
+    mic_devote(2u, &g_mic_h_avt);
+    mic_devote(AFE_HW_MACRO_BLOCK, &g_mic_h_macro);
+    elish_log("mic: powered down (%u/9 clocks off)\n", off);
 }
 
 /* pipa (12 Dec) bisect switches: an (empty) file of this name in System32\drivers\pipa-audio */
@@ -987,9 +1037,6 @@ BOOLEAN elish_sound_open(void)
         elish_sound_close_hw();
         return FALSE;
     }
-#if ELISH_MIC_BRINGUP
-    elish_mic_stage1_probe();
-#endif
     g_hw_open = TRUE;
     elish_log("sound: hardware ready for WaveRT playback + capture\n");
     return TRUE;
@@ -997,6 +1044,19 @@ BOOLEAN elish_sound_open(void)
 
 void elish_adsp_watch_tick(u32 seconds);
 static BOOLEAN g_watch_started;
+static volatile LONG64 g_mic_stopped_at;   /* 0 = in use or already off */
+static void mic_idle_check(void)
+{
+    LARGE_INTEGER t;
+    LONG64 s = InterlockedCompareExchange64(&g_mic_stopped_at, 0, 0);
+    KeQuerySystemTime(&t);
+    if (!s || t.QuadPart - s < (LONG64)MIC_IDLE_MS * 10000) return;
+    KeWaitForSingleObject(&g_cap_lock, Executive, KernelMode, FALSE, NULL);
+    if (!g_cap_thread) mic_power_down();
+    InterlockedExchange64(&g_mic_stopped_at, 0);
+    KeReleaseMutex(&g_cap_lock, FALSE);
+}
+
 static VOID sound_watch_thread_fn(PVOID ctx)
 {
     UNREFERENCED_PARAMETER(ctx);
@@ -1005,10 +1065,13 @@ static VOID sound_watch_thread_fn(PVOID ctx)
     while (!InterlockedCompareExchange(&g_init_stop, 0, 0)) {
         KeQuerySystemTime(&t);
         elish_adsp_watch_tick((u32)((t.QuadPart - t0.QuadPart) / 10000000ll) + 6u);
+        mic_idle_check();
+        pipa_dp_tick();
         /* pipa: playback and capture service GLINK themselves every 2 ms. With neither running, 20 ms
          * polling only keeps the CPUs from sleeping. */
         elish_sleep_ms(g_play_thread || g_cap_thread ? 20 : 500);
     }
+    g_watch_started = FALSE;   /* the next start of the device makes a new one */
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -1028,7 +1091,7 @@ static VOID sound_init_thread_fn(PVOID ctx)
     if (!ok) elish_log("sound: async background init failed\n");
     if (ok && !g_watch_started) {   /* pipa: keep GLINK serviced + catch ADSP crashes */
         HANDLE wh;
-        if (NT_SUCCESS(PsCreateSystemThread(&wh, THREAD_ALL_ACCESS, NULL, NULL, NULL, sound_watch_thread_fn, NULL))) {
+        if (NT_SUCCESS(IoCreateSystemThread(g_elish_driver, &wh, THREAD_ALL_ACCESS, NULL, NULL, NULL, sound_watch_thread_fn, NULL))) {
             ZwClose(wh);
             g_watch_started = TRUE;
         }
@@ -1059,7 +1122,7 @@ BOOLEAN elish_sound_open_async(void)
     InterlockedExchange(&g_init_stop, 0);
     KeClearEvent(&g_init_done_event);
     HANDLE th = NULL;
-    NTSTATUS st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, sound_init_thread_fn, NULL);
+    NTSTATUS st = IoCreateSystemThread(g_elish_driver, &th, THREAD_ALL_ACCESS, NULL, NULL, NULL, sound_init_thread_fn, NULL);
     if (!NT_SUCCESS(st)) {
         elish_log("sound: async thread create failed st=0x%x, fallback sync\n", (u32)st);
         return elish_sound_open();
@@ -1081,8 +1144,11 @@ static BOOLEAN elish_sound_wait_ready(void)
     return g_hw_open;
 }
 
+BOOLEAN pipa_sound_ready(void) { if (!elish_sound_wait_ready()) return FALSE; smmu_setup_audio_bypass(); return TRUE; }
+
 static void fill_period_from_cyclic(u32 p, u32 *read_off)
 {
+    static s16 tmp[PERIOD_BYTES / 2];   /* one playback thread */
     u8 *dst = g_dma_va + 4096 * p;
     if (!g_cyclic_buf || !g_cyclic_size) {
         RtlZeroMemory(dst, PERIOD_BYTES);
@@ -1090,14 +1156,19 @@ static void fill_period_from_cyclic(u32 p, u32 *read_off)
         u32 off = *read_off;
         u32 first = g_cyclic_size - off;
         if (first >= PERIOD_BYTES) {
-            RtlCopyMemory(dst, g_cyclic_buf + off, PERIOD_BYTES);
+            RtlCopyMemory(tmp, g_cyclic_buf + off, PERIOD_BYTES);
             off += PERIOD_BYTES;
             if (off >= g_cyclic_size) off = 0;
         } else {
-            RtlCopyMemory(dst, g_cyclic_buf + off, first);
-            RtlCopyMemory(dst + first, g_cyclic_buf, PERIOD_BYTES - first);
+            RtlCopyMemory(tmp, g_cyclic_buf + off, first);
+            RtlCopyMemory((u8 *)tmp + first, g_cyclic_buf, PERIOD_BYTES - first);
             off = PERIOD_BYTES - first;
         }
+        /* pipa (29 Dec): a sample at full scale makes the right pair (slot 1) crackle, the left pair not; measured
+         * with the microphone: clean up to 0.97, +17 dB of noise at 1.0. Overflows somewhere after the ADSP
+         * stream input. Keep both sides at 0.95. */
+        for (u32 i = 0; i < PERIOD_BYTES / 2; i++) tmp[i] = (s16)(((s32)tmp[i] * 31130) / 32768);
+        RtlCopyMemory(dst, tmp, PERIOD_BYTES);
         *read_off = off;
         InterlockedExchangeAdd64(&g_play_pos, (LONG64)PERIOD_BYTES);
     }
@@ -1111,7 +1182,7 @@ static void PlaybackThread(PVOID ctx)
 {
     UNREFERENCED_PARAMETER(ctx);
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
-#if ELISH_DEBUG_LOG
+#if ELISH_MIC_LOG
     elish_log("sound: playback thread started\n");
 #endif
 
@@ -1183,7 +1254,7 @@ BOOLEAN elish_sound_start_playback(u8 *cyclic_buf, u32 cyclic_size)
     InterlockedExchange64(&g_play_pos, 0);
     InterlockedExchange(&g_play_stop, 0);
     HANDLE th = NULL;
-    NTSTATUS st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, PlaybackThread, NULL);
+    NTSTATUS st = IoCreateSystemThread(g_elish_driver, &th, THREAD_ALL_ACCESS, NULL, NULL, NULL, PlaybackThread, NULL);
     if (NT_SUCCESS(st)) {
         ObReferenceObjectByHandle(th, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&g_play_thread, NULL);
         ZwClose(th);
@@ -1226,7 +1297,7 @@ static void CaptureThread(PVOID ctx)
 {
     UNREFERENCED_PARAMETER(ctx);
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
-#if ELISH_DEBUG_LOG
+#if ELISH_MIC_LOG
     elish_log("mic: capture thread started (port=0x%x ch=%u)\n", g_cap_port, g_cap_ch);
 #endif
     InterlockedExchange(&g_cap_returned_mask, 0);
@@ -1243,7 +1314,7 @@ static void CaptureThread(PVOID ctx)
             for (u32 p = 0; p < PERIODS; p++) {
                 if (!(back & (1 << p))) continue;
                 const u8 *src_buf = g_cap_dma_va + 8192u * p;
-#if ELISH_DEBUG_LOG
+#if ELISH_MIC_LOG
                 if (peak_logs < 3 || (peak_logs % 25u == 0u && peak_logs < 200u)) {
                     const s16 *sp = (const s16 *)src_buf;
                     s32 pk = 0;
@@ -1319,19 +1390,25 @@ static void CaptureThread(PVOID ctx)
 
 BOOLEAN elish_sound_start_capture(u8 *cyclic_buf, u32 cyclic_size)
 {
-    if (!elish_sound_wait_ready() || !g_mic_ready) return FALSE;
+    if (!elish_sound_wait_ready()) return FALSE;
+    if (!elish_flag("flag_mic")) { elish_log("mic: flag_mic missing, microphone off\n"); return FALSE; }
     smmu_setup_audio_bypass();
     KeWaitForSingleObject(&g_cap_lock, Executive, KernelMode, FALSE, NULL);
     if (g_cap_thread) {
         KeReleaseMutex(&g_cap_lock, FALSE);
         return TRUE;
     }
+    InterlockedExchange64(&g_mic_stopped_at, 0);
+    if (!g_mic_ready) {
+        elish_mic_stage1_probe();
+        if (!g_mic_ready) { mic_power_down(); KeReleaseMutex(&g_cap_lock, FALSE); return FALSE; }
+    }
     g_cap_cyclic_buf = cyclic_buf;
     g_cap_cyclic_size = cyclic_size;
     InterlockedExchange64(&g_cap_pos, 0);
     InterlockedExchange(&g_cap_stop, 0);
     HANDLE th = NULL;
-    NTSTATUS st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, CaptureThread, NULL);
+    NTSTATUS st = IoCreateSystemThread(g_elish_driver, &th, THREAD_ALL_ACCESS, NULL, NULL, NULL, CaptureThread, NULL);
     if (NT_SUCCESS(st)) {
         ObReferenceObjectByHandle(th, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&g_cap_thread, NULL);
         ZwClose(th);
@@ -1349,6 +1426,8 @@ void elish_sound_stop_capture(void)
         KeWaitForSingleObject(g_cap_thread, Executive, KernelMode, FALSE, NULL);
         ObDereferenceObject(g_cap_thread);
         g_cap_thread = NULL;
+        LARGE_INTEGER now; KeQuerySystemTime(&now);
+        InterlockedExchange64(&g_mic_stopped_at, now.QuadPart);   /* watch thread powers it down */
     }
     g_cap_cyclic_buf = NULL;
     g_cap_cyclic_size = 0;
@@ -1369,10 +1448,10 @@ void elish_sound_set_volume(s32 db_16_16, BOOLEAN muted)
     if (muted || db_16_16 <= -96 * 65536) {
         atten = 816; /* -102 dB mute */
     } else if (db_16_16 >= 0) {
-        atten = 24;  /* safe -3 dB ceiling below unity */
+        atten = 0;   /* pipa: full level (13 Dec build) */
     } else {
         u32 neg_db_eighths = (u32)((-(s64)db_16_16) >> 13); /* divide by 8192 = 65536/8 */
-        atten = neg_db_eighths + 24;
+        atten = neg_db_eighths;
         if (atten > 816) atten = 816;
     }
     InterlockedExchange(&g_vol_atten, (LONG)atten);
@@ -1383,6 +1462,7 @@ void elish_sound_set_volume(s32 db_16_16, BOOLEAN muted)
 
 void elish_sound_close(void)
 {
+    pipa_dp_close();
     InterlockedExchange(&g_init_stop, 1);
     if (g_init_thread && PsGetCurrentThread() != (PVOID)g_init_thread) {
         KeWaitForSingleObject(g_init_thread, Executive, KernelMode, FALSE, NULL);
@@ -1402,9 +1482,8 @@ static void elish_sound_close_hw(void)
     if (g_copp_open)   { if (adsp_ok && !apr_cmd("ADM CLOSE", APR_SVC_ADM, (u16)g_copp, ADM_CMD_CLOSE_V5, NULL, 0, 0, NULL)) adsp_ok = FALSE; g_copp_open = FALSE; }
     if (g_mapped)      { u32 h = g_map_handle; if (adsp_ok && !apr_cmd("ASM UNMAP", APR_SVC_ASM, 0, ASM_CMD_UNMAP, &h, sizeof(h), 0, NULL)) adsp_ok = FALSE; g_mapped = FALSE; }
     if (g_afe_on)      { u16 st[2] = { AFE_PORT_TERT_TDM_RX, 0 }; if (adsp_ok && !apr_cmd("AFE STOP", APR_SVC_AFE, 0, AFE_CMD_STOP, st, sizeof(st), 0, NULL)) adsp_ok = FALSE; g_afe_on = FALSE; }
-    if (adsp_ok && g_mic_h_dcodec) { struct { u32 id, h; } d = { AFE_HW_DCODEC_BLOCK, g_mic_h_dcodec }; elish_adsp_apr(APR_SVC_AFE, 0, 0, AFE_CMD_HW_DEVOTE, &d, sizeof(d), 0, NULL); }
-    if (adsp_ok && g_mic_h_macro)  { struct { u32 id, h; } d = { AFE_HW_MACRO_BLOCK,  g_mic_h_macro  }; elish_adsp_apr(APR_SVC_AFE, 0, 0, AFE_CMD_HW_DEVOTE, &d, sizeof(d), 0, NULL); }
-    g_mic_h_dcodec = 0; g_mic_h_macro = 0;
+    if (adsp_ok) mic_power_down();
+    g_mic_h_dcodec = 0; g_mic_h_macro = 0; g_mic_h_avt = 0;
     pins_disable();
     if (g_cap_stream_open) { if (adsp_ok) apr_cmd("ASM CAP CLOSE", APR_SVC_ASM, STREAM_PORT_CAP, ASM_CMD_CLOSE, NULL, 0, 0, NULL); g_cap_stream_open = FALSE; }
     if (g_cap_copp_open)   { if (adsp_ok) apr_cmd("ADM CAP CLOSE", APR_SVC_ADM, (u16)g_cap_copp, ADM_CMD_CLOSE_V5, NULL, 0, 0, NULL); g_cap_copp_open = FALSE; }

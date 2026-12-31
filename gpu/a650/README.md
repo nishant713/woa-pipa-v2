@@ -27,9 +27,15 @@ Registry values under `HKLM\SYSTEM\CurrentControlSet\Services\Adreno650\Paramete
 - `ScreenOffGatesDsiClocks`, `ScreenOffPanelSleep`: optional. `ScreenOffGatesMdpClocks`: leave it at 0 (no saving, and the one wake attempt with it failed).
 - Standby log in `C:\Windows\pipa-standby.log` (clocks, power domains, AOSS sleep counters).
 
-## 1.0.0.120 - 1.0.0.126 (patches 0022-0028)
+## 1.0.0.120 - 1.0.0.127 (patches 0022-0029)
 - 120: a timed-out GPU screen copy pauses for 1 s instead of using the CPU copy until restart.
 - 121: `DirectScan` shows full-screen flips directly from the display hardware (0 off, default; the author's tablet runs 2).
 - 122: `DisplayPort` (default 0): USB-C DisplayPort output. Works from 126 on; needs a USB-C driver that negotiates the display mode and reports it (callback `WinShengDpAltMode`).
 - 123: keeps the display reference source (REFGEN) on. Without it the screen flickers black after a USB role change.
 - 124-126: **HDMI works** through a USB-C hub (30 Dec): shared plug callback made permanent; the AUX switch (FSA4480, GPIO 44/45) and its I2C engine are set up before every use, because Windows parks the pins. 4K at 30 Hz and 1080p at 60 Hz on one TV and one hub, both plug directions, after a restart and after screen off. The PS5169 redriver never answers; the link works without it.
+- 127: tells the sound driver when the TV's audio clock runs (callback `PipaDpAudio`). `VirtualMode` (default 0) is untested.
+
+## Wireless display (31 Dec, user-mode files only)
+- `umd/fix_idd_adapter.py`: while Windows casts, it adds a virtual adapter, and Turnip picked that one, so new programs failed to start on the GPU. The script makes Turnip skip it.
+- `umd/fix_early_context.py`: `GetGPUThreadPriority` failed on a new device without a kernel context, which stopped the casting service.
+- Checked by casting to a Windows PC with the ARM64 files; the x64 file only with a test program; the 32-bit and OpenGL files are built the same way but not tested.
