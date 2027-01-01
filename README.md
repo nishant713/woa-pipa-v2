@@ -25,7 +25,7 @@ State of the author's tablet. 🔒 = included in the driver pack, but this versi
 | **PEP (power engine)** | ✅ own SM8250 port of open-source [QualcommPEP](https://github.com/NikkaGames/QualcommPEP) in [`pep/`](pep/), built by [`qpep/`](qpep/). The tablet runs a newer build with standby work 🔒 |
 | UFS, display (UEFI GOP framebuffer) | ✅ |
 | Power and volume buttons | ✅ [`drivers/pipabtn`](drivers/pipabtn) corrects Windows' button driver, which loses track after one missed signal and then restarts the tablet (stop code 0x1C8) |
-| Restarts | 🚧 after about 7 restarts the boot loader stops in FASTBOOT, because Windows never reports a good start. Way out: `fastboot set_active a`, `fastboot reboot` |
+| Restarts | ✅ after about 7 restarts the boot loader used to stop in FASTBOOT, because Windows never reported a good start. The installer reports it since v2027.01.03 (`tablet/slot-ok.ps1` there) |
 | SPMI, PMIC, PMIC GPIO, ADC, TLMM, QUP I2C/SPI | ✅ |
 | Touch (Novatek NT36532 over SPI) | ✅ own driver [`drivers/nt36532spi`](drivers/nt36532spi), multi-touch, runs together with the GPU driver. Needs `nt36532_csot.bin` / `nt36532_tianma.bin` in `System32\drivers` (see [pipa-mainline/xiaomi-pipa-firmware](https://github.com/pipa-mainline/xiaomi-pipa-firmware)). A reload for a rare start without touch is new and not yet proven 🔒 |
 | Backlight (KTZ8866) | ✅ own driver [`drivers/ktz8866`](drivers/ktz8866) |
