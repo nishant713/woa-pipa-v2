@@ -1,0 +1,60 @@
+From c3979d7d5718ac7d9e382f23ea2f69a92e991e56 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 20:41:24 +0530
+Subject: [PATCH 30/34] 1.0.0.128: Parameters\SysCache (default 0): GPU uses
+ the chip's system cache (memory type 0xF4, GBIF_SCACHE_CNTL1 slice 12); needs
+ pipallcc.sys
+
+---
+ kmd/src/disp.c |  1 +
+ kmd/src/hw.c   | 13 ++++++++++---
+ 2 files changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index 994aee6..a9c7374 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -204,6 +204,7 @@ static BOOLEAN DispPipaDirectAllowed(VOID);
+ static BOOLEAN DispPipaDirectLatched(ULONG Pa);
+ static VOID    DispPipaKeepPicture(VOID);
+ static ULONG   DispPipaParameter(PCWSTR Name, ULONG Default);
++ULONG          DispPipaSysCache(VOID) { return DispPipaParameter(L"SysCache", 0u); } /* read at every GPU start */
+ BOOLEAN        DispPipaVirtualMode(VOID) { return (BOOLEAN)(DispPipaParameter(L"VirtualMode", 0u) == 1u); }
+ 
+ static volatile UCHAR          *g_Sm8250MdssVa = NULL;
+diff --git a/kmd/src/hw.c b/kmd/src/hw.c
+index feb62d7..0ed0de3 100644
+--- a/kmd/src/hw.c
++++ b/kmd/src/hw.c
+@@ -2038,10 +2038,15 @@ static void     LlccWrBc(void *ctx, uint32_t off, uint32_t v) { (void)ctx; W32(g
+ static uint32_t LlccRdAnd(void *ctx, uint32_t off) { (void)ctx; return R32(g_LlccBcastAnd, off); }
+ static void     LlccStall(void *ctx, uint32_t us)  { (void)ctx; StallUs(us); }
+ 
++ULONG DispPipaSysCache(VOID);
+ static VOID HwLlcActivateLocked(VOID)
+ {
+-    /* SM8250 Stage 1: bypass LLCC system cache (avoid SM8550 LLCC MMIO addresses) */
+-    g_LlccGpuActive = FALSE;
++    /* SM8250: the slices themselves belong to pipallcc.sys; here only the slice number for all GPU blocks (Linux
++     * a6xx_llc_activate with an MMU-500: GBIF_SCACHE_CNTL1 bits 0-24 = 5 x slice 12, the page walk slice is the firmware's). */
++    ULONG was = KgslR32(0x3C02u);
++    g_LlccGpuActive = (BOOLEAN)(DispPipaSysCache() != 0u);
++    if (g_LlccGpuActive) KgslW32(0x3C02u, (was & ~0x01FFFFFFu) | 0x00C6318Cu);
++    LogPrint("pipa: system cache %s, SCACHE_CNTL1 %08x -> %08x\n", g_LlccGpuActive ? "on" : "off", was, KgslR32(0x3C02u));
+     g_LlccHtwActive = FALSE;
+ }
+ 
+@@ -2976,7 +2981,9 @@ static BOOLEAN ProgramCb0Locked(BOOLEAN SplitMode)
+     W32(g_Smmu, CB0_OFF + 0x030u, tcr);
+     W64(g_Smmu, CB0_OFF + 0x020u, ttbr0);
+     W64(g_Smmu, CB0_OFF + 0x028u, ttbr1);
+-    W32(g_Smmu, CB0_OFF + 0x038u, 0x0000FF44u);
++    /* pipa: memory type 0 (everything the CPU does not share) 0x44 = not cached; 0xF4 = the chip's system cache may keep it.
++     * That cache sits in front of the memory for all devices, so nothing has to be flushed. Needs pipallcc.sys (slices 11, 12). */
++    W32(g_Smmu, CB0_OFF + 0x038u, DispPipaSysCache() ? 0x0000FFF4u : 0x0000FF44u);
+     W32(g_Smmu, CB0_OFF + 0x03Cu, 0u);
+     W32(g_Smmu, CB0_OFF + 0x058u, R32(g_Smmu, CB0_OFF + 0x058u) & 0xC00001FEu);
+     W32(g_Smmu, CB0_OFF + 0x618u, 0u);
+-- 
+2.43.0
+

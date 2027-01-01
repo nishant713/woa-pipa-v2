@@ -1,0 +1,83 @@
+; Back and front camera of the Xiaomi Pad 6 (pipa). AVStream driver, from windows_oem_xiaomi_umi (BSD-2-Clause-Patent).
+[Version]
+Signature="$WINDOWS NT$"
+Class=Camera
+ClassGuid={ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
+Provider=%Provider%
+DriverVer=01/01/2027,1.0.0.8
+CatalogFile=pipacamks.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTARM64
+
+[Models.NTARM64]
+%Device%=Install,ROOT\PIPACAMKS
+
+[DestinationDirs]
+Files=13
+
+[SourceDisksNames]
+1=%Disk%
+
+[SourceDisksFiles]
+pipacamks.sys=1
+
+[Install.NT]
+Include=ks.inf,kscaptur.inf
+Needs=KS.Registration,KSCAPTUR.Registration.NT
+CopyFiles=Files
+
+[Files]
+pipacamks.sys
+
+[Install.NT.Interfaces]
+AddInterface=%KSCATEGORY_VIDEO%,%RearRef%,Rear
+AddInterface=%KSCATEGORY_CAPTURE%,%RearRef%,Rear
+AddInterface=%KSCATEGORY_VIDEO_CAMERA%,%RearRef%,Rear
+AddInterface=%KSCATEGORY_VIDEO%,%FrontRef%,Front
+AddInterface=%KSCATEGORY_CAPTURE%,%FrontRef%,Front
+AddInterface=%KSCATEGORY_VIDEO_CAMERA%,%FrontRef%,Front
+
+[Rear]
+AddReg=Rear.AddReg
+DelProperty=No.Location
+
+[Rear.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%NameRear%
+
+[Front]
+AddReg=Front.AddReg
+DelProperty=No.Location
+
+[Front.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%NameFront%
+
+; No position (DEVPKEY_Device_PhysicalDeviceLocation, written by 1.0.0.4): apps would turn the picture a second time, the driver does it.
+[No.Location]
+{540b947e-8b40-45bc-a8a2-6a0b894cbda2},9
+
+[Install.NT.Services]
+AddService=pipacamks,0x2,Service
+
+[Service]
+DisplayName=%Device%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\pipacamks.sys
+
+[Strings]
+Provider="pipa"
+Device="pipa cameras (OV13B10, hi846)"
+NameRear="pipa back camera"
+NameFront="pipa front camera"
+Disk="pipa camera driver"
+Proxy.CLSID="{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_VIDEO="{6994AD05-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_CAPTURE="{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_VIDEO_CAMERA="{E5323777-F976-4F5B-9B55-B94699C46E44}"
+RearRef="{7A1D3C50-2B64-4D0E-8F11-706970610001}"
+FrontRef="{7A1D3C50-2B64-4D0E-8F11-706970610002}"

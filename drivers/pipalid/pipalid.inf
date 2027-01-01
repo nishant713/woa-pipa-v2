@@ -1,0 +1,38 @@
+; The magnetic cover of the Xiaomi Pad 6 (pipa) as a laptop lid
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Provider%
+DriverVer=01/01/2027,1.0.0.1
+CatalogFile=pipalid.cat
+PnpLockdown=1
+[Manufacturer]
+%Provider%=Models,NTARM64
+[Models.NTARM64]
+%Device%=Install,ROOT\PIPALID
+[DestinationDirs]
+Files=13
+[SourceDisksNames]
+1=%Disk%
+[SourceDisksFiles]
+pipalid.sys=1
+[Install.NT]
+CopyFiles=Files
+[Files]
+pipalid.sys
+[Install.NT.Services]
+AddService=pipalid,0x2,Service
+[Service]
+DisplayName=%Device%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\pipalid.sys
+AddReg=Service.AddReg
+[Service.AddReg]
+HKR,Parameters,Enable,0x00010003,1
+[Strings]
+Provider="pipa"
+Device="Magnetic cover (pipa)"
+Disk="pipa cover driver"

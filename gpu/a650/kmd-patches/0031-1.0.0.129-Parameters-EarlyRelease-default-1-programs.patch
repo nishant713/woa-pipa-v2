@@ -1,0 +1,73 @@
+From 097cf8a23900a45da144e100aa10046a7e0f004a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 22:13:56 +0530
+Subject: [PATCH 31/34] 1.0.0.129: Parameters\EarlyRelease (default 1):
+ programs' pictures are free once the compositor's frame goes to the panel,
+ not after the panel latched it (Edge 3D pages ran at half the refresh rate)
+
+---
+ kmd/src/disp.c | 19 ++++++++++++++++---
+ 1 file changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index a9c7374..2b09d3a 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -5910,8 +5910,12 @@ static BOOLEAN DispComputeDirectScanoutPa(ULONGLONG MdlBasePa, ULONGLONG BoSize,
+ 
+ /* pipa direct scanout: Parameters\\DirectScan 0 = copy as before, 1 = on but not in the first 3 minutes after a
+  * start (for tests), 2 = on. Looked at every 2 s.
+- * Off while the timing engine is stopped, and for good after 5 flips that did not latch. */
++ * Off while the timing engine is stopped, and for good after 5 flips that did not latch.
++ * Parameters\\EarlyRelease 1 (default) = programs may draw into the picture the compositor has used as soon as the
++ * compositor's frame is handed to the panel; 0 = only after the panel really shows it (up to one refresh later, which
++ * held Edge's 3D pages at half the refresh rate). The compositor's own buffers always wait for the panel. */
+ static ULONGLONG g_PipaDirectNext;
++static ULONG g_PipaEarlyRelease = 1u;
+ static ULONG g_PipaDirectOn, g_PipaDirectFails, g_PipaDirectUsSum, g_PipaDirectUsMax, g_PipaDirectN;
+ 
+ static BOOLEAN DispPipaDirectAllowed(VOID)
+@@ -5922,6 +5926,9 @@ static BOOLEAN DispPipaDirectAllowed(VOID)
+         g_PipaDirectNext = KeQueryInterruptTime() + 20000000ULL;
+         if (on == 1u && KeQueryInterruptTime() < 1800000000ULL) on = 0u;
+         if (on != g_PipaDirectOn) LogPrint("pipa: direct scanout %s\n", on ? "on" : "off");
++        ULONG early = DispPipaParameter(L"EarlyRelease", 1u);
++        if (early != g_PipaEarlyRelease) LogPrint("pipa: early release %s\n", early ? "on" : "off");
++        g_PipaEarlyRelease = early;
+         g_PipaDirectOn = on;
+     }
+     if (g_PipaDirectOn == 0u) return FALSE;
+@@ -5985,7 +5992,7 @@ static BOOLEAN DispTrySm8250ZeroCopy(A740_ALLOCATION *Al, ULONG SrcPitch, ULONG
+     PPFN_NUMBER pfns;
+     SIZE_T pageCount, i;
+     ULONGLONG mdlBase, basePa, endOff;
+-    BOOLEAN knownContig = FALSE;
++    BOOLEAN knownContig = FALSE, released = FALSE;
+ 
+     if (!g_Sm8250ZeroCopyReady || g_Sm8250MdssVa == NULL || g_LutActive || Al == NULL ||
+         DispAllocHasUbwcHint(Al)) {
+@@ -6070,6 +6077,12 @@ static BOOLEAN DispTrySm8250ZeroCopy(A740_ALLOCATION *Al, ULONG SrcPitch, ULONG
+         KeMemoryBarrier();
+         MmioW32(g_Sm8250MdssVa, SM8250_CTL0_FLUSH_OFF, SM8250_CTL_FLUSH_VIG0);
+ #if PIPA_PORT
++        /* The compositor has finished reading the programs' pictures (its frame is complete, see waitFence in
++         * DispScanoutWork), so they need not wait for the panel. */
++        if (g_PipaEarlyRelease && Al->Bo != NULL && Al->Bo->IsCompositorBo) {
++            MsmNotifyCompositorFlip();
++            released = TRUE;
++        }
+         /* Windows may reuse the previous buffer as soon as this flip is reported, so report it only when
+          * both pipes really scan the new one. */
+         if (!DispPipaDirectLatched((ULONG)basePa)) {
+@@ -6082,7 +6095,7 @@ static BOOLEAN DispTrySm8250ZeroCopy(A740_ALLOCATION *Al, ULONG SrcPitch, ULONG
+     }
+ 
+     DispNoteConsumer(Al->Bo);
+-    if (Al->Bo != NULL && Al->Bo->IsCompositorBo) {
++    if (!released && Al->Bo != NULL && Al->Bo->IsCompositorBo) {
+         MsmNotifyCompositorFlip();
+     }
+     g_Sm8250CurBo = Al->Bo;
+-- 
+2.43.0
+

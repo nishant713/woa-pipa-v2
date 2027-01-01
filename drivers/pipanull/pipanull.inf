@@ -1,0 +1,108 @@
+; Names for parts of Qualcomm's reference tablet that the firmware tables list and the Xiaomi Pad 6 (pipa) lacks or does not use.
+; No driver file: Windows only stops showing them as unknown devices. Method as elish-null.inf of lgs3137's elish drivers.
+; Left out on purpose: USB (QCOM2590), audio switch (FSA04480). Camera and flash LED work through pipacamks and pipatorch.
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Provider%
+DriverVer=01/01/2027,1.0.0.2
+CatalogFile=pipanull.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTARM64
+
+[Models.NTARM64]
+%N_QCOM2507%=Null,ACPI\QCOM2507
+%N_QCOM2508%=Null,ACPI\QCOM2508
+%N_QCOM250E%=Null,ACPI\QCOM250E
+%N_QCOM2513%=Null,ACPI\QCOM2513
+%N_QCOM2514%=Null,ACPI\QCOM2514
+%N_QCOM2518%=Null,ACPI\QCOM2518
+%N_QCOM2531%=Null,ACPI\QCOM2531
+%N_QCOM2532%=Null,ACPI\QCOM2532
+%N_QCOM2535%=Null,ACPI\QCOM2535
+%N_QCOM254C%=Null,ACPI\QCOM254C
+%N_QCOM254E%=Null,ACPI\QCOM254E
+%N_QCOM2550%=Null,ACPI\QCOM2550
+%N_QCOM255A%=Null,ACPI\QCOM255A
+%N_QCOM255C%=Null,ACPI\QCOM255C
+%N_QCOM255D%=Null,ACPI\QCOM255D
+%N_QCOM255E%=Null,ACPI\QCOM255E
+%N_QCOM255F%=Null,ACPI\QCOM255F
+%N_QCOM2560%=Null,ACPI\QCOM2560
+%N_QCOM2561%=Null,ACPI\QCOM2561
+%N_QCOM2562%=Null,ACPI\QCOM2562
+%N_QCOM2563%=Null,ACPI\QCOM2563
+%N_QCOM2565%=Null,ACPI\QCOM2565
+%N_QCOM2567%=Null,ACPI\QCOM2567
+%N_QCOM2569%=Null,ACPI\QCOM2569
+%N_QCOM256D%=Null,ACPI\QCOM256D
+%N_QCOM2572%=Null,ACPI\QCOM2572
+%N_QCOM2577%=Null,ACPI\QCOM2577
+%N_QCOM257F%=Null,ACPI\QCOM257F
+%N_QCOM2581%=Null,ACPI\QCOM2581
+%N_QCOM2583%=Null,ACPI\QCOM2583
+%N_QCOM2599%=Null,ACPI\QCOM2599
+%N_QCOM259D%=Null,ACPI\QCOM259D
+%N_QCOM25A1%=Null,ACPI\QCOM25A1
+%N_QCOM25A7%=Null,ACPI\QCOM25A7
+%N_QCOM25A8%=Null,ACPI\QCOM25A8
+%N_QCOM25AA%=Null,ACPI\QCOM25AA
+%N_QCOM25AE%=Null,ACPI\QCOM25AE
+%N_QCOM25CF%=Null,ACPI\QCOM25CF
+%N_QCOM25D2%=Null,ACPI\QCOM25D2
+%N_QCOMFFFF%=Null,ACPI\QCOMFFFF
+%N_SSDE%=Null,ACPI\SSDE
+%N_LLC%=Null,ACPI\VEN_QCOM&DEV_258C&SUBSYS_MTP08250&REV_0002
+
+[Null.NT]
+
+[Null.NT.Services]
+AddService=,0x2
+
+[Strings]
+Provider="pipa"
+N_LLC="SM8250 system cache node, unused"
+N_QCOM2507="SM8250 MBRG, unused"
+N_QCOM2508="SM8250 remote file access (modem), unused"
+N_QCOM250E="SM8250 IPC router, unused"
+N_QCOM2513="SM8250 QDCI, unused"
+N_QCOM2514="SM8250 diagnostics router, unused"
+N_QCOM2518="SM8250 spare serial port"
+N_QCOM2531="SM8250 PMIC battery node, replaced by the pipa battery driver"
+N_QCOM2532="SM8250 compute DSP loader, unused"
+N_QCOM2535="SM8250 camera node, replaced by the pipa camera driver"
+N_QCOM254C="SM8250 device group (AGR0), unused"
+N_QCOM254E="SM8250 device group (AGR0), unused"
+N_QCOM2550="SM8250 device group (AGR0), unused"
+N_QCOM255A="SM8250 debug trace unit, unused"
+N_QCOM255C="SM8250 device group (AGR0), unused"
+N_QCOM255D="SM8250 device group (AGR0), unused"
+N_QCOM255E="SM8250 device group (AGR0), unused"
+N_QCOM255F="SM8250 radio coexistence, unused"
+N_QCOM2560="SM8250 compute DSP remote calls, unused"
+N_QCOM2561="SM8250 QCDB, unused"
+N_QCOM2562="SM8250 device group (AGR0), unused"
+N_QCOM2563="SM8250 device group (AGR0), unused"
+N_QCOM2565="SM8250 device group (AGR0), unused"
+N_QCOM2567="SM8250 device group (AGR0), unused"
+N_QCOM2569="SM8250 device group (AGR0), unused"
+N_QCOM256D="SM8250 LED node, replaced by the pipa flashlight driver"
+N_QCOM2572="SM8250 GPS (not in this tablet)"
+N_QCOM2577="SM8250 DPLB, unused"
+N_QCOM257F="SM8250 battery current limiter, unused"
+N_QCOM2581="SM8250 QWPP, unused"
+N_QCOM2583="SM8250 generic software interface, unused"
+N_QCOM2599="SM8250 secure processor, unused"
+N_QCOM259D="SM8250 device group (AGR0), unused"
+N_QCOM25A1="SM8250 modem network node (no modem in this tablet)"
+N_QCOM25A7="SM8250 smart card reader (not in this tablet)"
+N_QCOM25A8="SM8250 RVRM, unused"
+N_QCOM25AA="SM8250 chip partition node, unused"
+N_QCOM25AE="SM8250 content security node, unused"
+N_QCOM25CF="SM8250 debug bus, unused"
+N_QCOM25D2="SM8250 audio services node, unused"
+N_QCOMFFFF="SM8250 placeholder for a reference board part"
+N_SSDE="SM8250 SSDE, unused"

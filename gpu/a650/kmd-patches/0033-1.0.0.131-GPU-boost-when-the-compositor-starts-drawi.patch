@@ -1,0 +1,137 @@
+From e22c91ef54d279d54e78873ff740dc8431e5538f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 23:23:42 +0530
+Subject: [PATCH 33/34] 1.0.0.131: GPU boost when the compositor starts drawing
+ frame after frame (GpuBoostOpp, GpuBoostMs, GpuMinOpp)
+
+---
+ kmd/src/adreno740.h |  2 ++
+ kmd/src/disp.c      |  1 +
+ kmd/src/hw.c        | 45 ++++++++++++++++++++++++++++++++++++++++++++-
+ kmd/src/msm.c       |  1 +
+ 4 files changed, 48 insertions(+), 1 deletion(-)
+
+diff --git a/kmd/src/adreno740.h b/kmd/src/adreno740.h
+index e6c5c8b..765a69e 100644
+--- a/kmd/src/adreno740.h
++++ b/kmd/src/adreno740.h
+@@ -391,6 +391,8 @@ VOID     MsmNotifyCompositorFlip(VOID);
+ VOID MsmNotifyCompositorPresent(VOID);
+ BOOLEAN MsmCompositorPresentSeen(VOID);
+ extern ULONG g_PipaEarlyRelease;
++ULONG DispPipaParam(PCWSTR Name, ULONG Default); /* Services\\Adreno650\\Parameters, PASSIVE_LEVEL */
++VOID  HwPipaCompositorSubmit(VOID);
+ VOID     MsmNotifyScanout(VOID);
+ VOID     MsmNotifyConsumerProgress(VOID);
+ A740_BO *MsmBoCreate(SIZE_T Size);
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index f54e7e9..2ef7d01 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -204,6 +204,7 @@ static BOOLEAN DispPipaDirectAllowed(VOID);
+ static BOOLEAN DispPipaDirectLatched(ULONG Pa);
+ static VOID    DispPipaKeepPicture(VOID);
+ static ULONG   DispPipaParameter(PCWSTR Name, ULONG Default);
++ULONG          DispPipaParam(PCWSTR Name, ULONG Default) { return DispPipaParameter(Name, Default); }
+ ULONG          DispPipaSysCache(VOID) { return DispPipaParameter(L"SysCache", 0u); } /* read at every GPU start */
+ BOOLEAN        DispPipaVirtualMode(VOID) { return (BOOLEAN)(DispPipaParameter(L"VirtualMode", 0u) == 1u); }
+ 
+diff --git a/kmd/src/hw.c b/kmd/src/hw.c
+index 0ed0de3..9f56b47 100644
+--- a/kmd/src/hw.c
++++ b/kmd/src/hw.c
+@@ -5655,6 +5655,29 @@ NTSYSAPI NTSTATUS NTAPI ZwQuerySystemInformation(
+     ULONG SystemInformationLength,
+     PULONG ReturnLength);
+ 
++/* pipa: the governor below needs up to 180 ms to climb, about half of a Start menu animation. When the compositor
++ * starts drawing frame after frame following a pause, go to a high level at once (called at every compositor submit).
++ * A single frame (caret, clock) does not count: a second frame must follow within 80 ms.
++ * Parameters (re-read every 2 s): GpuBoostOpp 7 (0 = off), GpuBoostMs 300, GpuMinOpp 0 (floor while the GPU is on). */
++static volatile LONG   g_PipaBoost;
++static volatile LONG64 g_PipaBurstStart, g_PipaBurstLast;
++VOID HwPipaCompositorSubmit(VOID)
++{
++    LONG64 now = (LONG64)KeQueryInterruptTime();
++    LONG64 last = InterlockedExchange64(&g_PipaBurstLast, now);
++    if (now - last > 1000000LL) {                                   /* 100 ms pause */
++        InterlockedExchange64(&g_PipaBurstStart, now);
++        return;
++    }
++    LONG64 start = InterlockedCompareExchange64(&g_PipaBurstStart, 0, 0);
++    if (start != 0 && now - start >= 60000LL) {
++        if (InterlockedCompareExchange64(&g_PipaBurstStart, 0, start) == start && now - start <= 800000LL && g_DcvsStopInit) {
++            InterlockedExchange(&g_PipaBoost, 1);
++            KeSetEvent(&g_DcvsWakeEvent, IO_VIDEO_INCREMENT, FALSE);
++        }
++    }
++}
++
+ static VOID HwSm8250AutoFreqThread(PVOID Context)
+ {
+     UNREFERENCED_PARAMETER(Context);
+@@ -5675,6 +5698,8 @@ static VOID HwSm8250AutoFreqThread(PVOID Context)
+     ULONG gpuIdleTicks = 0u;
+     ULONG gpuVotes = 0u;
+     ULONG tick = 0u;
++    ULONG boostOpp = 7u, boostMs = 300u, minOpp = 0u, boosts = 0u;
++    ULONGLONG nextParams = 0ULL, boostUntil = 0ULL;
+     LARGE_INTEGER qFreq = { 0 };
+     LONGLONG prevGpuQpc = KeQueryPerformanceCounter(&qFreq).QuadPart;
+     ULONGLONG prevGpuBusy = HwReadGpuBusyCycles();
+@@ -5721,6 +5746,21 @@ static VOID HwSm8250AutoFreqThread(PVOID Context)
+             continue;
+         }
+         tick++;
++        ULONGLONG it = KeQueryInterruptTime();
++        if (it >= nextParams) {
++            nextParams = it + 20000000ULL;
++            boostOpp = DispPipaParam(L"GpuBoostOpp", 7u);
++            boostMs  = DispPipaParam(L"GpuBoostMs", 300u);
++            minOpp   = DispPipaParam(L"GpuMinOpp", 0u);
++            if (boostOpp > 7u) boostOpp = 7u;
++            if (boostMs > 5000u) boostMs = 5000u;
++            if (minOpp > 7u) minOpp = 7u;
++        }
++        BOOLEAN boostNow = (BOOLEAN)(InterlockedExchange(&g_PipaBoost, 0) != 0 && boostOpp != 0u);
++        if (boostNow) {
++            boostUntil = it + (ULONGLONG)boostMs * 10000ULL;
++            if ((++boosts % 200u) == 1u) LogPrint("pipa: GPU boost #%u to level %u\n", boosts, boostOpp);
++        }
+ 
+         /* 1. CPU Auto-Frequency (3 SM8250 EPSS clusters, 30 ms schedutil-style) */
+         ULONG retLen = 0u;
+@@ -5764,7 +5804,7 @@ static VOID HwSm8250AutoFreqThread(PVOID Context)
+         }
+ 
+         /* 2. GPU Auto-Frequency (SM8250 GMU HFI DCVS 305..940 MHz, every 60 ms) */
+-        if ((tick & 1u) == 0u && g_HwReady && !g_HwWedged && g_HfiVa != NULL) {
++        if (((tick & 1u) == 0u || boostNow) && g_HwReady && !g_HwWedged && g_HfiVa != NULL) {
+             LONGLONG nowQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+             ULONGLONG curBusy = HwReadGpuBusyCycles();
+             LONGLONG dtUs = (qFreq.QuadPart > 0) ? (((nowQpc - prevGpuQpc) * 1000000LL) / qFreq.QuadPart) : 60000LL;
+@@ -5798,6 +5838,9 @@ static VOID HwSm8250AutoFreqThread(PVOID Context)
+             } else {
+                 gpuIdleTicks = 0u;
+             }
++            if (it < boostUntil && targetOpp < boostOpp) targetOpp = boostOpp;
++            if (targetOpp < minOpp) targetOpp = minOpp;
++            if (targetOpp > maxGpuOpp) targetOpp = maxGpuOpp;
+             ULONG gpuTemp = HwReadTsens();
+             if (gpuTemp >= 920u && targetOpp > 3u) {
+                 targetOpp = 3u;
+diff --git a/kmd/src/msm.c b/kmd/src/msm.c
+index a6a47b5..5207fbd 100644
+--- a/kmd/src/msm.c
++++ b/kmd/src/msm.c
+@@ -3971,6 +3971,7 @@ static NTSTATUS Submit(struct drm_msm_gem_submit *A, PVOID Owner, A740_SUBMIT_TI
+             InterlockedExchange(&g_DwmLastRing0Fence, (LONG)fence);
+             if (!InterlockedIncrement(&g_DwmSubmitSeq)) InterlockedIncrement(&g_DwmSubmitSeq);
+             InterlockedExchange64(&g_DwmLastSubmitQpc, KeQueryPerformanceCounter(NULL).QuadPart);
++            HwPipaCompositorSubmit();
+         }
+         g_LastSubmitOwner = Owner;
+         if (dev != NULL) {
+-- 
+2.43.0
+

@@ -5,7 +5,9 @@
 // DrainTest=N (26 Dec): suspend USB input (USBIN_CMD_IL 0x1340) for N minutes so the tablet runs from
 // its battery with the cable in. Ends on time, at 25 % battery, at 43 C, on DrainStop=1, shutdown,
 // unload, and every driver start clears it.
-// Services\pipachg\Parameters (re-read every 2 s): Enable (1), MaxMa (2000, range 500..2500).
+// Services\pipachg\Parameters (re-read every 2 s): Enable (1), MaxMa (2000, range 500..3000).
+// Above 2000 mA (28 Dec, up to 15 W; the stock device tree allows 3 A): only from a Type-C 3 A source, only
+// between 15 C and 38 C, and never again before unplug once the source dropped at the higher limit.
 // Log: \SystemRoot\pipa-chg.log
 #include <ntddk.h>
 #include <ntstrsafe.h>
@@ -58,10 +60,19 @@ static VOID Out(const char *fmt, ...)
     RtlStringCbVPrintfA(g_log + u, sizeof(g_log) - u, fmt, ap); va_end(ap);
 }
 
+/* pipausbc uses the same read channel: a value only counts when two reads agree (two-byte readings may move a little in between) */
 static NTSTATUS Rd(PBATT_CTX c, UCHAR sid, USHORT a, UCHAR *b, ULONG len)
 {
-    ULONG r; NTSTATUS st = STATUS_IO_DEVICE_ERROR;
-    for (r = 0; r < 8 && !NT_SUCCESS(st); r++) { if (r) KeStallExecutionProcessor(300); st = SpmiRead(c, sid, a, b, len); }
+    ULONG r; NTSTATUS st = STATUS_IO_DEVICE_ERROR; UCHAR x[4] = { 0 }, y[4] = { 0 };
+    for (r = 0; r < 8; r++) {
+        if (r) KeStallExecutionProcessor(300);
+        st = SpmiRead(c, sid, a, x, len); if (!NT_SUCCESS(st)) continue;
+        st = SpmiRead(c, sid, a, y, len); if (!NT_SUCCESS(st)) continue;
+        if (len == 2) { LONG d = (LONG)(SHORT)(x[1] << 8 | x[0]) - (LONG)(SHORT)(y[1] << 8 | y[0]); LONG m = a == 0x4009 ? 0 : a == 0x4288 ? 2 : 2048; if (d >= -m && d <= m) break; }   /* charge, degrees C, current or voltage */
+        else if (RtlEqualMemory(x, y, len)) break;
+        st = STATUS_IO_DEVICE_ERROR;
+    }
+    if (NT_SUCCESS(st)) RtlCopyMemory(b, y, len);
     return st;
 }
 
@@ -204,25 +215,27 @@ static VOID PowerSample(WINDOW *w, BOOLEAN plugged)
 static VOID Monitor(PVOID context)
 {
     STATE s = { FALSE, 0x0A, 0 };
-    ULONG plugged = 0, ticks = 0, drops = 0, raisedAt = 0;
-    BOOLEAN hot = FALSE;
+    ULONG plugged = 0, ticks = 0, drops = 0, raisedAt = 0, unplugged = 0;
+    BOOLEAN hot = FALSE, warm = FALSE, noFast = FALSE;
     static WINDOW window;
     LARGE_INTEGER wait;
     UNREFERENCED_PARAMETER(context);
     wait.QuadPart = -20000000ll;
-    Out("pipachg 2 started\r\n");
+    Out("pipachg 5 started\r\n");
     UsbInput(FALSE);                 /* a drain test must never survive a driver restart */
     ClearParam(L"DrainTest"); ClearParam(L"DrainStop");
     for (;;) {
         UCHAR rt = 0, misc = 0, sink = 0, apsd = 0, cfg = 0, ovr = 0, b[2] = { 0 };
-        ULONG want = 0, max = Param(L"MaxMa", 2000);
+        ULONG want = 0, pd, max = Param(L"MaxMa", 2000);
         LONG temp = 0, ma = 0; BOOLEAN ok, changed = FALSE;
 
         if (KeWaitForSingleObject(&g_stop, Executive, KernelMode, FALSE, &wait) == STATUS_SUCCESS) break;
         ticks++;
         PowerSample(&window, plugged != 0);
         if (max < 500) max = 500;
-        if (max > 2500) max = 2500;
+        if (max > 3000) max = 3000;
+        pd = Param(L"PdMa", 0);                                   /* the source's own limit, written by pipausbc */
+        if (pd && pd < max) max = pd < 500 ? 500 : pd;
         ok = NT_SUCCESS(Rd(&g_c, 2, 0x1310, &rt, 1)) && NT_SUCCESS(Rd(&g_c, 2, 0x150B, &misc, 1)) &&
              NT_SUCCESS(Rd(&g_c, 2, 0x1506, &sink, 1)) && NT_SUCCESS(Rd(&g_c, 2, 0x1308, &apsd, 1)) &&
              NT_SUCCESS(Rd(&g_c, 2, 0x1370, &cfg, 1)) && NT_SUCCESS(Rd(&g_c, 2, 0x1342, &ovr, 1)) &&
@@ -232,6 +245,7 @@ static VOID Monitor(PVOID context)
         if (NT_SUCCESS(Rd(&g_c, 2, 0x41A2, b, 2)))
             ma = (LONG)(((LONGLONG)(SHORT)(b[1] << 8 | b[0]) * 488281) / 1000000);
         if (temp >= 43) hot = TRUE; else if (temp <= 40) hot = FALSE;
+        if (temp >= 38 || temp < 15) warm = TRUE; else if (temp <= 35) warm = FALSE;
 
         {   /* drain test */
             static ULONGLONG until;
@@ -268,16 +282,23 @@ static VOID Monitor(PVOID context)
         }
 
         if ((rt & 0x10) && !(misc & 0x40)) {
-            plugged++;
+            plugged++; unplugged = 0;
         } else {
-            if (plugged && s.held && ticks - raisedAt < 15) drops++;     /* source gave up soon after */
+            if (plugged && s.held && ticks - raisedAt < 15) {            /* source gave up soon after */
+                drops++;
+                if (s.ma > 2000) { noFast = TRUE; Out("source dropped at %lu mA, staying at 2000\r\n", s.ma); }
+            } else if (!plugged && !s.held && ++unplugged >= 5) {
+                noFast = FALSE;                                          /* 10 s without a source: new one */
+            }
             plugged = 0;
         }
         if (plugged >= 2 && !hot && drops < 3 && Param(L"Enable", 1)) {  /* 2 ticks: detection done */
             if (sink & 0x02) want = max;                                  /* Type-C Rp 3 A   */
             else if (sink & 0x04) want = 1500;                            /* Type-C Rp 1.5 A */
             else if (apsd & 0x0C) want = 1500;                            /* CDP or DCP      */
+            if (pd >= 500 && want < max) want = max;                      /* a contract counts more than the CC pull-up or D+/D- */
             if (want > max) want = max;
+            if (want > 2000 && (warm || noFast)) want = 2000;
             want -= want % 50;
         }
         if (s.held && ticks - raisedAt >= 30) drops = 0;

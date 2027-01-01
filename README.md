@@ -5,9 +5,9 @@ Bring-up notes, patches and tooling for running **Windows 11 Pro ARM64** on the
 [Project Silicium Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) UEFI and the
 [WOA-Project Kona BSP](https://github.com/WOA-Project/windows_silicon_qcom_kona).
 
-> ⚠️ Experimental. Works as a daily desktop on the author's tablet: touch, Wi-Fi, Bluetooth, GPU, sound, front camera, sensors,
-> video decoding, HDMI over USB-C with sound, wireless display and 15 W charging. Rear camera and charging above 15 W do not work, and standby
-> still uses too much power. Everything here can brick your device if misused. Back up all partitions first, and prefer
+> ⚠️ Experimental. Works as a daily desktop on the author's tablet: touch, Wi-Fi, Bluetooth, GPU, sound, both cameras, sensors,
+> video decoding, HDMI over USB-C with sound, wireless display, magnetic cover and 15 W charging. Charging above 15 W does not work, and standby
+> still uses more power than Android. Everything here can brick your device if misused. Back up all partitions first, and prefer
 > `fastboot boot` over flashing.
 
 ## Installing
@@ -20,7 +20,7 @@ This repository holds source, patches and notes. The installer and driver downlo
 > [release notes](https://github.com/nishant713/woa-pipa-installer/blob/main/guide/RELEASE_NOTES.md). Do not use the older releases; they have no power driver.
 > Reports from clean installs, good or bad, are very welcome.
 
-## Status (2026-12-31)
+## Status (2027-01-01)
 State of the author's tablet. 🔒 = included in the test release v2026.12.30, but this version's source is not in this repository yet.
 
 | Area | State |
@@ -35,21 +35,23 @@ State of the author's tablet. 🔒 = included in the test release v2026.12.30, b
 | Battery gauge | ✅ own driver [`drivers/pipabatt`](drivers/pipabatt) |
 | Wi-Fi (QCA6390, PCIe) | ✅ needs `PCI0._CCA = 0`, the SMMU mapping in [`drivers/pipapwr`](drivers/pipapwr) and **pipa's own board data** (`bd_pipa255.elf` as `bdwlan.*`, [`scripts/windows/RUN_WIFI_BDF_PIPA.bat`](scripts/windows/RUN_WIFI_BDF_PIPA.bat)); the generic reference-board file breaks WPA and internet. Random "code 10" starts: fixed in the UEFI on the author's tablet since 28 Dec 🔒, cause in [`docs/WIFI_BLUETOOTH.md`](docs/WIFI_BLUETOOTH.md) |
 | Bluetooth (QCA6390, UART) | ✅ set up by [`drivers/pipapwr`](drivers/pipapwr). **Range fixed on 28 Dec**: the antenna switch supply L16A was off, see [`docs/WIFI_BLUETOOTH.md`](docs/WIFI_BLUETOOTH.md) |
-| USB-C: mouse, keyboard, hub | ✅ the port supplies 5 V 🔒 |
-| USB-C: tablet connected to a PC | ✅ file access from the PC, automatic switching between PC, accessories and charger 🔒. Measured at USB 2 speed only |
-| USB-C: HDMI / DisplayPort | ✅ desktop on a TV through a USB-C hub: 1080p at 60 Hz, 4K at 30 Hz, plug either way round, back by itself after replugging and standby 🔒 (needs the USB-C driver). Sound on the TV as a second output. Tested with one hub and one TV |
-| Wireless display (Miracast) | ✅ Win + K, tested with a Windows PC as the receiver, with some delay and a low frame rate; not tested with a TV. Needs `ForceEnableDWMClone` = 1 (DWORD) under `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers` and a restart |
-| **GPU (Adreno 650)** | ✅ Direct3D 11 for ARM64, x64 and 32-bit apps, OpenGL 4.6 (OpenGL and 32-bit checked with small test programs only), 🚧 Direct3D 12 (basic test only). Smooth 120 Hz desktop, brightness, sleep/wake, all orientations. Driver 1.0.0.127, source in [`gpu/a650/`](gpu/a650) |
+| USB-C: mouse, keyboard, hub | ✅ the port supplies 5 V, own driver [`drivers/pipausbc`](drivers/pipausbc). Hubs with their own power work too: the tablet charges through them and can show its picture on a TV at the same time (tested with one hub) |
+| USB-C: tablet connected to a PC | ✅ file access from the PC, automatic switching between PC, accessories and charger ([`drivers/pipausbsw`](drivers/pipausbsw); the file access program is not published here yet 🔒). USB 2 speed. If nothing appears, plug the cable in again at the PC |
+| USB-C: HDMI / DisplayPort | ✅ desktop on a TV through a USB-C hub: 1080p at 60 Hz, 4K at 30 Hz, extended or duplicated, plug either way round, back by itself after replugging, standby and plugging power into the hub. Sound on the TV as a second output. Tested with one hub and one TV |
+| Wireless display (Miracast) | ✅ Win + K, extended or duplicated, tested with a Windows PC as the receiver, with some delay and a low frame rate; not tested with a TV. Needs `ForceEnableDWMClone` = 1 (DWORD) under `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers` and a restart |
+| **GPU (Adreno 650)** | ✅ Direct3D 11 for ARM64, x64 and 32-bit apps, OpenGL 4.6 (OpenGL and 32-bit checked with small test programs only), 🚧 Direct3D 12 (basic test only). Smooth 120 Hz desktop, brightness, sleep/wake, all orientations. Driver 1.0.0.132, source in [`gpu/a650/`](gpu/a650) |
 | Video decoding (Venus) | ✅ H.264, HEVC and VP9 up to 4K in tests, 1080p60 VP9 in Edge with some dropped frames 🔒. No AV1 (not supported by the chip); 10-bit VP9 untested |
 | **Speakers** (4× AW88261 via ADSP, TDM) | ✅ own driver [`drivers/pipa-audio`](drivers/pipa-audio), based on lgs3137's elish audio driver (BSD-2-Clause-Patent). The right side crackles above about 70 % volume. See [`docs/AUDIO.md`](docs/AUDIO.md) |
 | Microphone | ✅ main microphone, mono 🔒 |
-| **Front camera** (hi846) | ✅ own driver [`drivers/pipacam`](drivers/pipacam) + Windows 11 virtual camera "pipa front camera": works in browsers, Media Foundation apps, the Windows Camera app and Settings. A fix for the preview freezing after a few seconds is not yet confirmed. See [`docs/CAMERA.md`](docs/CAMERA.md) |
+| **Cameras** (back OV13B10, front hi846) | ✅ own driver [`drivers/pipacamks`](drivers/pipacamks), from windows_oem_xiaomi_umi: up to 1080p at 30 fps, Camera app, browsers, Firefox. No autofocus on the back camera, colours only roughly tuned, one program and one camera at a time. Replaces [`drivers/pipacam`](drivers/pipacam) |
+| Magnetic cover | ✅ own driver [`drivers/pipalid`](drivers/pipalid): Windows treats the cover as a laptop lid (screen off when closed, on when opened) |
+| Unknown devices in Device Manager | ✅ [`drivers/pipanull`](drivers/pipanull) names the parts of Qualcomm's reference tablet that the Pad 6 does not have |
 | Flashlight (rear LED) | ✅ own driver and toggle program [`drivers/pipatorch`](drivers/pipatorch) |
 | Sensors (accelerometer/gyro, ambient light) | ✅ auto-rotate and auto-brightness, [`drivers/pipasensors`](drivers/pipasensors) |
-| CPU frequency scaling | ✅ own governor [`drivers/pipadvfs`](drivers/pipadvfs) |
-| Charging | ✅ up to 15 W (5 V 3 A) from a Type-C 3 A charger 🔒. The release is set to 10 W; `MaxMa` = 3000 under `Services\pipachg\Parameters` gives 15 W. A long 15 W charge from a low battery is untested |
-| Modern standby | 🚧 sleeps and wakes. About 0.36 W measured with the Wi-Fi and Bluetooth chips switched off in standby 🔒, about 0.45-0.5 W with only Wi-Fi off. The whole chip does not reach its deepest sleep yet. See [`docs/STANDBY.md`](docs/STANDBY.md) |
-| Rear camera, charging above 15 W (USB-PD / charge pump) | ⏳ not working |
+| CPU frequency scaling, system cache | ✅ own governor [`drivers/pipadvfs`](drivers/pipadvfs); the chip's 3 MB cache is switched on by [`drivers/pipallcc`](drivers/pipallcc) |
+| Charging | ✅ up to 15 W (5 V 3 A) from a Type-C 3 A charger, never more than a USB-PD source or hub allows. A long 15 W charge from an empty battery is untested |
+| Modern standby | 🚧 sleeps and wakes. About 0.45 W measured over a night and over 5 hours with the cover closed, Wi-Fi and Bluetooth chips switched off. The whole chip does not reach its deepest sleep yet. See [`docs/STANDBY.md`](docs/STANDBY.md) |
+| Charging above 15 W (USB-PD / charge pump), official keyboard on the pin connector | ⏳ not working |
 | **Ubuntu 26.04 dual boot** | ✅ GRUB menu on the ESP (no PC needed to switch), GPU-accelerated Linux, Wi-Fi, Bluetooth, speakers. See [`docs/LINUX_DUALBOOT.md`](docs/LINUX_DUALBOOT.md) |
 
 Details: [`docs/STATUS_LOG.md`](docs/STATUS_LOG.md) · PEP debugging: [`docs/PEP_FINDINGS.md`](docs/PEP_FINDINGS.md) · Plan: [`docs/ROADMAP.md`](docs/ROADMAP.md) · UEFI build: [`uefi/BUILD.md`](uefi/BUILD.md)
@@ -80,8 +82,8 @@ Binary patches to Qualcomm drivers are kept **local only** (not redistributable)
 | `pep/QualcommPEP/` | QualcommPEP with the SM8250 (`qcpep8250`) port: GCC/ICB/RPMh tables from Linux sm8250 |
 | `qpep/` | Build scripts for the PEP on the Windows PC |
 | `linux/` | Ubuntu side: GRUB boot menu config, UCM audio profile, WirePlumber rule, read-only register dump tools, 26.04 build script |
-| `drivers/` | Own drivers: touch, backlight, battery, charging (`pipachg`), CPU governor (`pipadvfs`), Bluetooth and power/SMMU helper (`pipapwr`), Bluetooth probe (`pipabt`), GPU power helper (`pipagpu`), speakers (`pipa-audio`), flashlight (`pipatorch`), front camera + virtual camera (`pipacam`), sensors (`pipasensors`) |
-| `gpu/a650/` | Adreno 650 driver patches (up to 1.0.0.126) and build files for Direct3D 11/12, Vulkan and OpenGL (AGPL-3.0) |
+| `drivers/` | Own drivers: touch, backlight, battery, charging (`pipachg`), CPU governor (`pipadvfs`), Bluetooth and power/SMMU helper (`pipapwr`), Bluetooth probe (`pipabt`), GPU power helper (`pipagpu`), speakers (`pipa-audio`), flashlight (`pipatorch`), cameras (`pipacamks`; `pipacam` is the older front camera only), USB-C port (`pipausbc`, `pipausbsw`), magnetic cover (`pipalid`), system cache (`pipallcc`), device names (`pipanull`), sensors (`pipasensors`) |
+| `gpu/a650/` | Adreno 650 driver patches (up to 1.0.0.132) and build files for Direct3D 11/12, Vulkan and OpenGL (AGPL-3.0) |
 | `tools/hw/` | Small test drivers for clocks, rails, sleep states, PCIe and the Wi-Fi/Bluetooth chip |
 | `uefi/qtimer/` | Scripts that add an always-on timer entry (CSRT) to a Mu image |
 | `tools/gpu_probe/` | D3D11 / ANGLE / Electron probes used to debug apps on the GPU |

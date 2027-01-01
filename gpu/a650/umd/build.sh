@@ -16,3 +16,4 @@ sed -i "s/ENABLE_FEATURE(vk12, storageBuffer8BitAccess, true)/ENABLE_FEATURE(vk1
 cp -a $U/Source/GPU/d3d11-dxvk $W/g/umd; cp -a $H/../kmd-src $W/kmd 2>/dev/null || cp -a /home/claude/a650/kmd $W/kmd
 python3 -I $H/fix_early_context.py $W/g/umd   # GetGPUThreadPriority on a fresh device (Miracast)
 make -C $W/g/umd -j4 DXVK_PATH=$W/dxvk WDK_INC=/home/claude/dbyv2/wdkinc
+# pipa, 1 Jan 2027: run fix_video_rotation.py $W/dxvk before the make above, then finish_a64.py on build/dist/adreno740_d3d11umd.dll

@@ -1,0 +1,69 @@
+From 4a2da28f52a5dfbbe0e9d46b9553cc027363a4cf Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 16:53:59 +0530
+Subject: [PATCH 34/34] 1.0.0.132: Parameters\DpReserve (default 1): the
+ external screen's 35 MB picture buffer is taken at start and kept (after
+ hours of use no block was left: dark TV, mode changes without effect)
+
+---
+ kmd/src/disp.c | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index 2ef7d01..03890ea 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -558,6 +558,11 @@ static ULONG                    g_DpScanCount = 0;
+ static volatile LONG            g_DpDirectFlipBusy = 0;
+ static A740_DP_TIMING           g_DpCommitTiming;
+ static PMDL                     g_DpStagingMdl = NULL;
++#if PIPA_PORT
++/* pipa has no MDSS stage-1 tables, so the external screen's buffer must be one block below 4 GiB. After hours of use
++ * there is none (1 Jan 2027: dark TV, 8 MB and 33 MB both refused): taken once at start, kept until the driver stops. */
++static BOOLEAN                  g_DpStagingKeep = FALSE;
++#endif
+ static PVOID                    g_DpStagingVa = NULL;
+ static ULONGLONG                g_DpStagingPa = 0ULL;
+ static SIZE_T                   g_DpStagingBytes = 0u;
+@@ -4230,6 +4235,14 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
+         if (g_DpMdpVa == NULL || g_DpDispCcVa == NULL) g_DpPipaEnabled = FALSE;
+         else LogPrint("dp: display engine gate %s, INTF_0 en=%x status=%x\n", DpGateOpen(g_DpDispCcVa) ? "open" : "closed",
+                       MmioR32(g_DpMdpVa, DPU9_INTF0_OFFSET), MmioR32(g_DpMdpVa, DPU9_INTF0_OFFSET + DPU9_INTF_STATUS));
++        if (g_DpPipaEnabled && g_ScanLockInit && DispPipaParameter(L"DpReserve", 1u) != 0u) {
++            /* the largest mode dp.c accepts; a larger one would not fit and leak the kept block */
++            KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
++            g_DpStagingKeep = DispDpEnsureStaging(4096u, 2160u);
++            KeReleaseMutex(&g_ScanLock, FALSE);
++            LogPrint("dp: picture buffer %s: %llu KB at 0x%llx\n", g_DpStagingKeep ? "reserved" : "NOT reserved",
++                     (ULONGLONG)g_DpStagingBytes / 1024ULL, g_DpStagingPa);
++        }
+     }
+     DpInitAndProbe();
+ #endif
+@@ -4398,6 +4411,9 @@ VOID DispStop(VOID)
+     KeWaitForSingleObject(&g_ScanLock, Executive, KernelMode, FALSE, NULL);
+     DispDpPipelineDisable();
+     DispCursorShutdownLocked();
++#if PIPA_PORT
++    g_DpStagingKeep = FALSE;
++#endif
+     DispDpFreeStaging();
+     g_DpFlipAlloc = NULL;
+     g_FlipAlloc = NULL;
+@@ -7256,6 +7272,13 @@ static BOOLEAN DispDpEnsureCloneBack(UINT W, UINT H)
+ static VOID DispDpFreeStaging(VOID)
+ {
+     DispDpFreeCloneBack();
++#if PIPA_PORT
++    if (g_DpStagingKeep && g_DpStagingMdl != NULL) {
++        RtlZeroMemory(g_DpStagingVa, g_DpStagingBytes);   /* kept for the next plug-in or mode, without the old picture */
++        KeMemoryBarrier();
++        return;
++    }
++#endif
+     if (g_DpStagingMdl != NULL) {
+         if (g_DpStagingScattered) {
+             if (g_DpStagingPa != 0ULL) {
+-- 
+2.43.0
+

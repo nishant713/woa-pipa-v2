@@ -1,0 +1,147 @@
+From a77a1ed6e56b3d01a058e9476a15563a88acef3b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 22:26:10 +0530
+Subject: [PATCH 32/34] 1.0.0.130: EarlyRelease 2 (default): announce the
+ compositor's frame at DxgkDdiPresent; 3 = diagnosis; release wait statistics
+
+---
+ kmd/src/adreno740.h |  3 +++
+ kmd/src/ddi.c       |  9 +++++++++
+ kmd/src/disp.c      | 14 ++++++++------
+ kmd/src/msm.c       | 30 +++++++++++++++++++++++++++++-
+ 4 files changed, 49 insertions(+), 7 deletions(-)
+
+diff --git a/kmd/src/adreno740.h b/kmd/src/adreno740.h
+index 772c3a4..e6c5c8b 100644
+--- a/kmd/src/adreno740.h
++++ b/kmd/src/adreno740.h
+@@ -388,6 +388,9 @@ NTSTATUS MsmEscape(struct topazgpu_escape *Esc, PVOID Owner);
+ VOID     MsmReleaseOwner(PVOID Owner);
+ VOID     MsmResetLastOwner(VOID);
+ VOID     MsmNotifyCompositorFlip(VOID);
++VOID MsmNotifyCompositorPresent(VOID);
++BOOLEAN MsmCompositorPresentSeen(VOID);
++extern ULONG g_PipaEarlyRelease;
+ VOID     MsmNotifyScanout(VOID);
+ VOID     MsmNotifyConsumerProgress(VOID);
+ A740_BO *MsmBoCreate(SIZE_T Size);
+diff --git a/kmd/src/ddi.c b/kmd/src/ddi.c
+index ced32c8..a30ef66 100644
+--- a/kmd/src/ddi.c
++++ b/kmd/src/ddi.c
+@@ -1544,6 +1544,15 @@ static NTSTATUS APIENTRY TgPresent(const HANDLE hContext, DXGKARG_PRESENT *A)
+                 MsmMarkRedirected(srcAl->Bo);
+             }
+         }
++        else if (A->Flags.Flip && !A->Flags.RedirectedFlip && g_PipaEarlyRelease >= 2u &&
++                 src != NULL && src->hDeviceSpecificAllocation != NULL) {
++            A740_ALLOCATION *srcAl = (A740_ALLOCATION *)src->hDeviceSpecificAllocation;
++            if (srcAl->Bo != NULL && srcAl->Bo->IsCompositorBo) {
++                static volatile LONG said;
++                MsmNotifyCompositorPresent();
++                if (InterlockedExchange(&said, 1) == 0) LogPrint("pipa: compositor frames are announced at present\n");
++            }
++        }
+         return STATUS_SUCCESS;
+     }
+     if (A->DmaSize < 8u || A->DmaBufferPrivateDataSize < sizeof(A740_CMD) || c == NULL || A->pDmaBuffer == NULL) {
+diff --git a/kmd/src/disp.c b/kmd/src/disp.c
+index 2b09d3a..f54e7e9 100644
+--- a/kmd/src/disp.c
++++ b/kmd/src/disp.c
+@@ -5911,11 +5911,11 @@ static BOOLEAN DispComputeDirectScanoutPa(ULONGLONG MdlBasePa, ULONGLONG BoSize,
+ /* pipa direct scanout: Parameters\\DirectScan 0 = copy as before, 1 = on but not in the first 3 minutes after a
+  * start (for tests), 2 = on. Looked at every 2 s.
+  * Off while the timing engine is stopped, and for good after 5 flips that did not latch.
+- * Parameters\\EarlyRelease 1 (default) = programs may draw into the picture the compositor has used as soon as the
++ * Parameters\\EarlyRelease 2 (default) = as 1, but already when the compositor presents its frame; 1 = programs may draw into the picture the compositor has used as soon as the
+  * compositor's frame is handed to the panel; 0 = only after the panel really shows it (up to one refresh later, which
+  * held Edge's 3D pages at half the refresh rate). The compositor's own buffers always wait for the panel. */
+ static ULONGLONG g_PipaDirectNext;
+-static ULONG g_PipaEarlyRelease = 1u;
++ULONG g_PipaEarlyRelease = 2u;
+ static ULONG g_PipaDirectOn, g_PipaDirectFails, g_PipaDirectUsSum, g_PipaDirectUsMax, g_PipaDirectN;
+ 
+ static BOOLEAN DispPipaDirectAllowed(VOID)
+@@ -5926,8 +5926,8 @@ static BOOLEAN DispPipaDirectAllowed(VOID)
+         g_PipaDirectNext = KeQueryInterruptTime() + 20000000ULL;
+         if (on == 1u && KeQueryInterruptTime() < 1800000000ULL) on = 0u;
+         if (on != g_PipaDirectOn) LogPrint("pipa: direct scanout %s\n", on ? "on" : "off");
+-        ULONG early = DispPipaParameter(L"EarlyRelease", 1u);
+-        if (early != g_PipaEarlyRelease) LogPrint("pipa: early release %s\n", early ? "on" : "off");
++        ULONG early = DispPipaParameter(L"EarlyRelease", 2u);
++        if (early != g_PipaEarlyRelease) LogPrint("pipa: early release %u\n", early);
+         g_PipaEarlyRelease = early;
+         g_PipaDirectOn = on;
+     }
+@@ -6080,7 +6080,8 @@ static BOOLEAN DispTrySm8250ZeroCopy(A740_ALLOCATION *Al, ULONG SrcPitch, ULONG
+         /* The compositor has finished reading the programs' pictures (its frame is complete, see waitFence in
+          * DispScanoutWork), so they need not wait for the panel. */
+         if (g_PipaEarlyRelease && Al->Bo != NULL && Al->Bo->IsCompositorBo) {
+-            MsmNotifyCompositorFlip();
++            /* normally announced at DxgkDdiPresent already; again here would cover a frame still being drawn */
++            if (g_PipaEarlyRelease < 2u || !MsmCompositorPresentSeen()) MsmNotifyCompositorFlip();
+             released = TRUE;
+         }
+         /* Windows may reuse the previous buffer as soon as this flip is reported, so report it only when
+@@ -6095,7 +6096,8 @@ static BOOLEAN DispTrySm8250ZeroCopy(A740_ALLOCATION *Al, ULONG SrcPitch, ULONG
+     }
+ 
+     DispNoteConsumer(Al->Bo);
+-    if (!released && Al->Bo != NULL && Al->Bo->IsCompositorBo) {
++    if (!released && Al->Bo != NULL && Al->Bo->IsCompositorBo &&
++        (g_PipaEarlyRelease < 2u || !MsmCompositorPresentSeen())) {
+         MsmNotifyCompositorFlip();
+     }
+     g_Sm8250CurBo = Al->Bo;
+diff --git a/kmd/src/msm.c b/kmd/src/msm.c
+index 7021b6e..a6a47b5 100644
+--- a/kmd/src/msm.c
++++ b/kmd/src/msm.c
+@@ -207,6 +207,24 @@ VOID MsmNotifyCompositorFlip(VOID)
+     }
+ }
+ 
++/* pipa: the compositor handed its frame over (DxgkDdiPresent, Flip). All its submits for this frame are in the ring,
++ * and its fence is waited for separately, so the programs' previous pictures need not wait until this flip gets its
++ * turn at the panel (up to one refresh later when a flip is still pending). */
++static volatile LONG64 g_DwmPresentQpc;
++VOID MsmNotifyCompositorPresent(VOID)
++{
++    InterlockedExchange64(&g_DwmPresentQpc, KeQueryPerformanceCounter(NULL).QuadPart);
++    MsmNotifyCompositorFlip();
++}
++
++/* TRUE while the compositor's frames are announced by the call above. */
++BOOLEAN MsmCompositorPresentSeen(VOID)
++{
++    LARGE_INTEGER f, now = KeQueryPerformanceCounter(&f);
++    LONGLONG last = InterlockedCompareExchange64(&g_DwmPresentQpc, 0, 0);
++    return (BOOLEAN)(last != 0 && now.QuadPart - last < f.QuadPart / 10);
++}
++
+ static ULONG MsmWaitDwmComposeIdle(ULONG LastSeenSeq, ULONG TimeoutMs)
+ {
+     ULONG curFlipSeq = (ULONG)InterlockedCompareExchange(&g_DwmLastFlipSubmitSeq, 0, 0);
+@@ -4611,7 +4629,17 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
+                 BOOLEAN dwmComposing = (BOOLEAN)(!DispIsOwnerAsidScanning(ownerAsid) ||
+                                                  ((LONG)(subSeq - flipSeq) > 0));
+                 if (dwmComposing) {
+-                    ULONG newSeq = MsmWaitDwmComposeIdle(lastSeenSeq, w->timeout_ms);
++                    /* EarlyRelease 3 (diagnosis only): wait for the compositor's fence, not for its next frame */
++                    ULONGLONG t0 = A740Time100ns(), us;
++                    ULONG newSeq = MsmWaitDwmComposeIdle(g_PipaEarlyRelease >= 3u ? 0u : lastSeenSeq, w->timeout_ms);
++                    static volatile LONG64 sum; static volatile LONG n, longOnes;
++                    us = (A740Time100ns() - t0) / 10ULL;
++                    InterlockedExchangeAdd64(&sum, (LONG64)us);
++                    if (us > 3000ULL) InterlockedIncrement(&longOnes);
++                    if (InterlockedIncrement(&n) % 1200 == 0)
++                        LogPrint("pipa: picture release, last 1200: avg %llu us, over 3 ms %d, mode %u\n",
++                                 (ULONGLONG)InterlockedExchange64(&sum, 0) / 1200ULL,
++                                 InterlockedExchange(&longOnes, 0), g_PipaEarlyRelease);
+                     dev->LastDwmComposeSeq = newSeq;
+                 } else {
+                     dev->LastDwmComposeSeq = flipSeq;
+-- 
+2.43.0
+
