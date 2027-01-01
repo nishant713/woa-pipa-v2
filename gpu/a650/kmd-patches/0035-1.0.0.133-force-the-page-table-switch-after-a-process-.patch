@@ -1,0 +1,29 @@
+From e2a209c437045f3b1a2aafd0bd45edd1b06c382a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 00:14:30 +0530
+Subject: [PATCH] 1.0.0.133: force the page table switch after a process table
+ is destroyed (black screen at wake)
+
+---
+ kmd/src/hw.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/kmd/src/hw.c b/kmd/src/hw.c
+index 9f56b47..d0fae5d 100644
+--- a/kmd/src/hw.c
++++ b/kmd/src/hw.c
+@@ -1359,7 +1359,10 @@ VOID HwAsRelease(A740_AS *As)
+                             memPa == l1Pa || memAsid == asid) {
+                             g_RingTtbr0Pa[r] = g_DefaultAs->L1Pa;
+                             g_RingAsid[r] = g_DefaultAs->Asid;
+-                            g_RingCtxSeqno[r] = 0u;
++                            /* pipa: only the notes change here, CB0 still has the dying table. 0 is the
++                             * seqno of g_DefaultAs, so its next submit (screen copy) skipped the switch
++                             * and the CP faulted on its own IB (1 Jan 2027, black screen at wake). */
++                            g_RingCtxSeqno[r] = 0xFFFFFFFFu;
+                             g_RingLastPreemptGen[r] = 0xFFFFFFFFu;
+                             g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_TTBR0_LO]      = (ULONG)(defTtbr0 & 0xFFFFFFFFULL);
+                             g_MemptrsVa[MEMPTRS_RING(r) + MEMPTRS_OFF_TTBR0_LO + 1u] = (ULONG)(defTtbr0 >> 32);
+-- 
+2.43.0
+

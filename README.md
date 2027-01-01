@@ -11,24 +11,21 @@ Bring-up notes, patches and tooling for running **Windows 11 Pro ARM64** on the
 > `fastboot boot` over flashing.
 
 ## Installing
-This repository holds source, patches and notes. The installer and driver downloads are in
-[woa-pipa-installer](https://github.com/nishant713/woa-pipa-installer).
+This repository holds source, patches and notes. The installer and the driver downloads are in
+**[woa-pipa-installer-v2](https://github.com/nishant713/woa-pipa-installer-v2)**. It replaces the older
+woa-pipa-installer, which used a wrong Wi-Fi driver, left out drivers and needed a recovery that does not work on many tablets.
 
-> **Test release [v2026.12.30](https://github.com/nishant713/woa-pipa-installer/releases/tag/v2026.12.30)** (31 Dec 2026): same driver versions as on the
-> author's tablet, power driver included, touch firmware fetched automatically, UEFI with the Wi-Fi "code 10" fix.
-> **No complete clean install has been confirmed yet**, and installing erases data: back up first and read the
-> [release notes](https://github.com/nishant713/woa-pipa-installer/blob/main/guide/RELEASE_NOTES.md). Do not use the older releases; they have no power driver.
-> Reports from clean installs, good or bad, are very welcome.
-
-## Status (2027-01-01)
-State of the author's tablet. 🔒 = included in the test release v2026.12.30, but this version's source is not in this repository yet.
+## Status (2027-01-02)
+State of the author's tablet. 🔒 = included in the driver pack, but this version's source is not in this repository yet.
 
 | Area | State |
 |---|---|
-| Windows 11 Pro 22621 (22H2) install + boot | ✅ unattended, boots to desktop. Newer Windows versions are untested |
+| Windows 11 Pro 22621 (22H2) install + boot | ✅ unattended, boots to desktop. A fresh Windows from the installer (in a virtual disk on the author's tablet) came up with all 17 parts of the self-test running. Newer Windows versions are untested |
 | Mu-Silicium UEFI | ✅ with [`0001-pipa-fix-boot-ram-manager.patch`](uefi/patches/0001-pipa-fix-boot-ram-manager.patch) + DSDT edits (see `acpi/`) |
 | **PEP (power engine)** | ✅ own SM8250 port of open-source [QualcommPEP](https://github.com/NikkaGames/QualcommPEP) in [`pep/`](pep/), built by [`qpep/`](qpep/). The tablet runs a newer build with standby work 🔒 |
-| UFS, display (UEFI GOP framebuffer), power/volume buttons | ✅ |
+| UFS, display (UEFI GOP framebuffer) | ✅ |
+| Power and volume buttons | ✅ [`drivers/pipabtn`](drivers/pipabtn) corrects Windows' button driver, which loses track after one missed signal and then restarts the tablet (stop code 0x1C8) |
+| Restarts | 🚧 after about 7 restarts the boot loader stops in FASTBOOT, because Windows never reports a good start. Way out: `fastboot set_active a`, `fastboot reboot` |
 | SPMI, PMIC, PMIC GPIO, ADC, TLMM, QUP I2C/SPI | ✅ |
 | Touch (Novatek NT36532 over SPI) | ✅ own driver [`drivers/nt36532spi`](drivers/nt36532spi), multi-touch, runs together with the GPU driver. Needs `nt36532_csot.bin` / `nt36532_tianma.bin` in `System32\drivers` (see [pipa-mainline/xiaomi-pipa-firmware](https://github.com/pipa-mainline/xiaomi-pipa-firmware)). A reload for a rare start without touch is new and not yet proven 🔒 |
 | Backlight (KTZ8866) | ✅ own driver [`drivers/ktz8866`](drivers/ktz8866) |
@@ -39,9 +36,9 @@ State of the author's tablet. 🔒 = included in the test release v2026.12.30, b
 | USB-C: tablet connected to a PC | ✅ file access from the PC, automatic switching between PC, accessories and charger ([`drivers/pipausbsw`](drivers/pipausbsw); the file access program is not published here yet 🔒). USB 2 speed. If nothing appears, plug the cable in again at the PC |
 | USB-C: HDMI / DisplayPort | ✅ desktop on a TV through a USB-C hub: 1080p at 60 Hz, 4K at 30 Hz, extended or duplicated, plug either way round, back by itself after replugging, standby and plugging power into the hub. Sound on the TV as a second output. Tested with one hub and one TV |
 | Wireless display (Miracast) | ✅ Win + K, extended or duplicated, tested with a Windows PC as the receiver, with some delay and a low frame rate; not tested with a TV. Needs `ForceEnableDWMClone` = 1 (DWORD) under `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers` and a restart |
-| **GPU (Adreno 650)** | ✅ Direct3D 11 for ARM64, x64 and 32-bit apps, OpenGL 4.6 (OpenGL and 32-bit checked with small test programs only), 🚧 Direct3D 12 (basic test only). Smooth 120 Hz desktop, brightness, sleep/wake, all orientations. Driver 1.0.0.132, source in [`gpu/a650/`](gpu/a650) |
+| **GPU (Adreno 650)** | ✅ Direct3D 11 for ARM64, x64 and 32-bit apps, OpenGL 4.6 (OpenGL and 32-bit checked with small test programs only), 🚧 Direct3D 12 (basic test only). Smooth 120 Hz desktop, brightness, sleep/wake, all orientations. Driver 1.0.0.133, source in [`gpu/a650/`](gpu/a650) |
 | Video decoding (Venus) | ✅ H.264, HEVC and VP9 up to 4K in tests, 1080p60 VP9 in Edge with some dropped frames 🔒. No AV1 (not supported by the chip); 10-bit VP9 untested |
-| **Speakers** (4× AW88261 via ADSP, TDM) | ✅ own driver [`drivers/pipa-audio`](drivers/pipa-audio), based on lgs3137's elish audio driver (BSD-2-Clause-Patent). The right side crackles above about 70 % volume. See [`docs/AUDIO.md`](docs/AUDIO.md) |
+| **Speakers** (4× AW88261 via ADSP, TDM) | ✅ own driver [`drivers/pipa-audio`](drivers/pipa-audio), based on lgs3137's elish audio driver (BSD-2-Clause-Patent). No crackle at full volume since 1 Jan. See [`docs/AUDIO.md`](docs/AUDIO.md) |
 | Microphone | ✅ main microphone, mono 🔒 |
 | **Cameras** (back OV13B10, front hi846) | ✅ own driver [`drivers/pipacamks`](drivers/pipacamks), from windows_oem_xiaomi_umi: up to 1080p at 30 fps, Camera app, browsers, Firefox. No autofocus on the back camera, colours only roughly tuned, one program and one camera at a time. Replaces [`drivers/pipacam`](drivers/pipacam) |
 | Magnetic cover | ✅ own driver [`drivers/pipalid`](drivers/pipalid): Windows treats the cover as a laptop lid (screen off when closed, on when opened) |
@@ -82,8 +79,8 @@ Binary patches to Qualcomm drivers are kept **local only** (not redistributable)
 | `pep/QualcommPEP/` | QualcommPEP with the SM8250 (`qcpep8250`) port: GCC/ICB/RPMh tables from Linux sm8250 |
 | `qpep/` | Build scripts for the PEP on the Windows PC |
 | `linux/` | Ubuntu side: GRUB boot menu config, UCM audio profile, WirePlumber rule, read-only register dump tools, 26.04 build script |
-| `drivers/` | Own drivers: touch, backlight, battery, charging (`pipachg`), CPU governor (`pipadvfs`), Bluetooth and power/SMMU helper (`pipapwr`), Bluetooth probe (`pipabt`), GPU power helper (`pipagpu`), speakers (`pipa-audio`), flashlight (`pipatorch`), cameras (`pipacamks`; `pipacam` is the older front camera only), USB-C port (`pipausbc`, `pipausbsw`), magnetic cover (`pipalid`), system cache (`pipallcc`), device names (`pipanull`), sensors (`pipasensors`) |
-| `gpu/a650/` | Adreno 650 driver patches (up to 1.0.0.132) and build files for Direct3D 11/12, Vulkan and OpenGL (AGPL-3.0) |
+| `drivers/` | Own drivers: touch, backlight, battery, charging (`pipachg`), CPU governor (`pipadvfs`), Bluetooth and power/SMMU helper (`pipapwr`), Bluetooth probe (`pipabt`), GPU power helper (`pipagpu`), speakers (`pipa-audio`), flashlight (`pipatorch`), cameras (`pipacamks`; `pipacam` is the older front camera only), USB-C port (`pipausbc`, `pipausbsw`), magnetic cover (`pipalid`), side buttons (`pipabtn`), system cache (`pipallcc`), device names (`pipanull`), sensors (`pipasensors`) |
+| `gpu/a650/` | Adreno 650 driver patches (up to 1.0.0.133) and build files for Direct3D 11/12, Vulkan and OpenGL (AGPL-3.0) |
 | `tools/hw/` | Small test drivers for clocks, rails, sleep states, PCIe and the Wi-Fi/Bluetooth chip |
 | `uefi/qtimer/` | Scripts that add an always-on timer entry (CSRT) to a Mu image |
 | `tools/gpu_probe/` | D3D11 / ANGLE / Electron probes used to debug apps on the GPU |

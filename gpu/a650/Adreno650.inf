@@ -3,13 +3,14 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=12/24/2026,1.0.0.109
+DriverVer=01/01/2027,1.0.0.133
 CatalogFile=Adreno650.cat
 PnpLockdown=1
 
 [DestinationDirs]
 Files=13
 UmdFiles=11
+UmdFilesX86=16425
 
 [SourceDisksNames]
 1=%Disk%,,,
@@ -24,6 +25,13 @@ vulkan_freedreno_x64.dll=1
 adreno740_d3d12umd.dll=1
 adreno740_d3d12umd_a64.dll=1
 adreno740_d3d12umd_x64.dll=1
+adreno740_ogl.dll=1
+adreno740_ogl_zink.dll=1
+adreno740_ogl_zink_x64.dll=1
+adreno740_ogl_x86.dll=1
+adreno740_ogl_zink_x86.dll=1
+vulkan_freedreno_x86.dll=1
+adreno740_d3d11umd_x86.dll=1
 
 [Manufacturer]
 %Mfg%=Models,NTarm64.10.0
@@ -34,7 +42,7 @@ adreno740_d3d12umd_x64.dll=1
 
 [Inst]
 FeatureScore=CA
-CopyFiles=Files,UmdFiles
+CopyFiles=Files,UmdFiles,UmdFilesX86
 AddReg=DevReg
 
 [Files]
@@ -50,10 +58,27 @@ vulkan_freedreno_x64.dll
 adreno740_d3d12umd.dll
 adreno740_d3d12umd_a64.dll
 adreno740_d3d12umd_x64.dll
+adreno740_ogl.dll
+adreno740_ogl_zink.dll
+adreno740_ogl_zink_x64.dll
+
+[UmdFilesX86]
+adreno740_ogl_x86.dll
+adreno740_ogl_zink_x86.dll
+vulkan_freedreno_x86.dll
+adreno740_d3d11umd_x86.dll
 
 [DevReg]
 HKR,,InstalledDisplayDrivers,0x00010000,"%11%\adreno740_d3d11umd"
 HKR,,UserModeDriverName,0x00010000,"<>","%11%\adreno740_d3d11umd.dll","%11%\adreno740_d3d11umd.dll","%11%\adreno740_d3d12umd.dll"
+HKR,,InstalledDisplayDriversWow,0x00010000,"%16425%\adreno740_d3d11umd_x86"
+HKR,,UserModeDriverNameWow,0x00010000,"<>","%16425%\adreno740_d3d11umd_x86.dll","%16425%\adreno740_d3d11umd_x86.dll"
+HKR,,OpenGLDriverName,0x00010000,"adreno740_ogl.dll"
+HKR,,OpenGLDriverNameWoW,0x00010000,"adreno740_ogl_x86.dll"
+HKR,,OpenGLFlags,0x00010001,3
+HKR,,OpenGLFlagsWoW,0x00010001,3
+HKR,,OpenGLVersion,0x00010001,0x1000
+HKR,,OpenGLVersionWoW,0x00010001,0x1000
 HKR,,HardwareInformation.AdapterString,0x00000000,"Adreno 650 (umi port for pipa)"
 
 [Inst.Services]
@@ -66,6 +91,21 @@ StartType=3
 ErrorControl=1
 LoadOrderGroup=Video
 ServiceBinary=%13%\Adreno650.sys
+AddReg=SvcReg
+
+; direct screen output, HDMI over USB-C, panel and GPU off with the screen (0 = off)
+[SvcReg]
+HKR,Parameters,DirectScan,0x00010001,2
+HKR,Parameters,DisplayPort,0x00010001,1
+HKR,Parameters,ScreenOffStopsScanout,0x00010001,1
+HKR,Parameters,ScreenOffGpuOff,0x00010001,1
+HKR,Parameters,ScreenOffGatesDsiClocks,0x00010001,1
+HKR,Parameters,ScreenOffPanelSleep,0x00010001,1
+HKR,Parameters,ScreenOffGatesMdpClocks,0x00010001,0
+HKR,Parameters,SysCache,0x00010001,1
+HKR,Parameters,EarlyRelease,0x00010001,3
+HKR,Parameters,GpuBoostOpp,0x00010001,7
+HKR,Parameters,DpReserve,0x00010001,1
 
 [Strings]
 Provider="pipa-woa"

@@ -831,7 +831,7 @@ static void StartTv(_In_ PDEVICE_OBJECT DeviceObject, _In_ PRESOURCELIST Resourc
 static NTSTATUS StartDevice(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp, _In_ PRESOURCELIST ResourceList)
 {
     UNREFERENCED_PARAMETER(Irp);
-    elish_log("=== pipa audio (Xiaomi Pad 6) WaveRT StartDevice, build 0x0007 ===\n");
+    elish_log("=== pipa audio (Xiaomi Pad 6) WaveRT StartDevice, build 0x000a ===\n");
     if (!elish_sound_open_async()) {
         elish_log("wavert: elish_sound_open_async FAILED\n");
         return STATUS_DEVICE_HARDWARE_ERROR;

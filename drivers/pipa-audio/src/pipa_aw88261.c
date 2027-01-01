@@ -16,6 +16,7 @@
  */
 #include "elish_hw.h"
 BOOLEAN elish_flag(const char *name);
+u32 pipa_tune(const char *key, u32 dflt);
 
 #define TLMM_WEST_PHYS      0x0F100000ULL
 #define TLMM_SOUTH_PHYS     0x0F500000ULL
@@ -460,6 +461,27 @@ BOOLEAN elish_speaker_start(void)
         u16 st = 0;
         u32 t;
         if (!g_present[i]) continue;
+        {   /* test switches (file tune): TDM slot, I2S set-up, one free register per amp */
+            static const char *const ks[PIPA_NUM_AMPS] = { "slot_pr", "slot_sl", "slot_pl", "slot_sr" };
+            static const char *const k1[PIPA_NUM_AMPS] = { "i1_pr", "i1_sl", "i1_pl", "i1_sr" };
+            static const char *const k2[PIPA_NUM_AMPS] = { "i2_pr", "i2_sl", "i2_pl", "i2_sr" };
+            static const char *const k3[PIPA_NUM_AMPS] = { "i3_pr", "i3_sl", "i3_pl", "i3_sr" };
+            u32 sl = pipa_tune(ks[i], g_amps[i].rx_slot) & 15u, v1 = pipa_tune(k1[i], 0x10000u), v3 = pipa_tune(k3[i], 0x10000u);
+            aw_write(i, AW_I2SCTRL2, (u16)pipa_tune(k2[i], 0x5000u | (i << 8) | (sl << 4) | sl));
+            if (v1 <= 0xffffu) aw_write(i, AW_I2SCTRL1, (u16)v1);
+            if (v3 <= 0xffffu) aw_write(i, AW_I2SCTRL3, (u16)v3);
+            /* w1..w4 = 0xMRRVVVV: amp mask (1 pr, 2 sl, 4 pl, 8 sr), register, value */
+            static const char *const kw[4] = { "w1", "w2", "w3", "w4" };
+            for (u32 k = 0; k < 4; k++) {
+                u32 w = pipa_tune(kw[k], 0), rg = (w >> 16) & 0xffu;
+                if (((w >> 24) & (1u << i)) && rg >= 5 && rg < 0x78) {
+                    u16 was = 0;
+                    aw_read(i, (u8)rg, &was);
+                    aw_write(i, (u8)rg, (u16)w);
+                    elish_log("aw88261: %s: test reg %02x %04x -> %04x\n", g_amps[i].name, rg, was, w & 0xffffu);
+                }
+            }
+        }
         aw_update(i, AW_SYSCTRL, AW_PWDN, 0);
         elish_sleep_ms(2);
         for (t = 0; t < 40; t++) {
@@ -482,6 +504,9 @@ BOOLEAN elish_speaker_start(void)
         aw_update(i, AW_SYSCTRL, AW_HMUTE, 0);
         {   u16 dummy; aw_read(i, AW_SYSINT, &dummy); aw_read(i, AW_SYSINT, &dummy); }
         elish_log("aw88261: %s: started (sysst 0x%04x)\n", g_amps[i].name, st);
+        {   u16 r[6] = { 0 };
+            for (u32 k = 0; k < 6; k++) aw_read(i, (u8)(AW_SYSCTRL + k), &r[k]);
+            elish_log("aw88261: %s: 04..09 = %04x %04x %04x %04x %04x %04x\n", g_amps[i].name, r[0], r[1], r[2], r[3], r[4], r[5]); }
         started++;
     }
     if (!started) return FALSE;
@@ -513,6 +538,13 @@ void elish_speaker_stop(void)
 {
     if (!g_tlmm[0] || !g_tlmm[1] || !g_tlmm[2]) return;
     if (g_output_ready && g_output_on) {
+        for (u32 i = 0; i < PIPA_NUM_AMPS; i++) {      /* faults collected while playing */
+            u16 r[8] = { 0 };
+            static const u8 q[8] = { AW_SYSST, AW_SYSINT, 0x20, 0x21, 0x22, 0x23, 0x60, 0x61 };
+            if (!g_present[i]) continue;
+            for (u32 k = 0; k < 8; k++) aw_read(i, q[k], &r[k]);
+            elish_log("aw88261: %s: at stop st %04x int %04x  20..23 %04x %04x %04x %04x  60/61 %04x %04x\n", g_amps[i].name, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        }
         elish_speaker_volume(AW_MUTE_VOL, 1);
         elish_speaker_quiesce();
     }

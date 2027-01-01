@@ -35,10 +35,12 @@ Registry values under `HKLM\SYSTEM\CurrentControlSet\Services\Adreno650\Paramete
 - 124-126: **HDMI works** through a USB-C hub (30 Dec): shared plug callback made permanent; the AUX switch (FSA4480, GPIO 44/45) and its I2C engine are set up before every use, because Windows parks the pins. 4K at 30 Hz and 1080p at 60 Hz on one TV and one hub, both plug directions, after a restart and after screen off. The PS5169 redriver never answers; the link works without it.
 - 127: tells the sound driver when the TV's audio clock runs (callback `PipaDpAudio`). `VirtualMode` (default 0) is untested.
 
-## 1.0.0.128 - 1.0.0.132 (patches 0030-0034)
+## 1.0.0.128 - 1.0.0.133 (patches 0030-0035)
 - 128: `SysCache` (default 0, the tablet runs 1): the GPU uses the chip's system cache. Needs `drivers/pipallcc`.
 - 129-130: `EarlyRelease` (the tablet runs 3): a program's picture counts as free as soon as the compositor's frame is done. 3D pages in Edge went from 60 to 119 fps (WebGL aquarium). With 3 a wrong frame could in theory show for one refresh; not seen so far.
 - 131: `GpuBoostOpp` (the tablet runs 7), `GpuBoostMs`, `GpuMinOpp`: raises the GPU clock when the desktop starts drawing. Start menu and quick settings: 118-119 fps, 96-107 before (together with new governor values).
+- 133: black screen at wake. When the program that owned the active page table ended, the driver noted its own table as active without telling the chip; its next own job (screen copy) then read from the dead table and the GPU hung.
+- Start permission: the driver starts only with `Parameters\Armed` = 1 (one trial start, used up before anything else) or `Confirmed` = 1. The installer does both; without them Device Manager shows code 37.
 - 132: `DpReserve` (default 1): 35 MB for the external screen are taken at start. Before, a TV stayed dark when it was plugged in after many hours of use.
 
 ## Video on a rotated screen (1 Jan)

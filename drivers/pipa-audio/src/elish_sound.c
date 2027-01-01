@@ -288,6 +288,7 @@ static BOOLEAN afe_set_port_param(u16 port, u32 mod, u32 param, const void *data
     return FALSE;
 }
 
+u32 pipa_tune(const char *key, u32 dflt);
 static BOOLEAN afe_start(void)
 {
     #pragma pack(push, 1)
@@ -302,6 +303,7 @@ static BOOLEAN afe_start(void)
     #pragma pack(pop)
     u8 pkt[64];
 
+    tdm.sync_mode = (u16)pipa_tune("sync", 1); tdm.delay = (u16)pipa_tune("delay", 1);
     if (!afe_set_port_param(AFE_PORT_TERT_TDM_RX, AFE_MOD_I2S /* AUDIO_DEV_INTERFACE */, AFE_PARAM_TDM_CFG, &tdm, sizeof(tdm)))
         return FALSE;
     if (!afe_set_port_param(AFE_PORT_TERT_TDM_RX, AFE_MOD_TDM, AFE_PARAM_SLOT_MAP, &smap, sizeof(smap)))
@@ -324,8 +326,12 @@ static BOOLEAN afe_start(void)
     return TRUE;
 }
 
+static u32 g_ch4;
+u32 pipa_tune(const char *key, u32 dflt);
+
 static BOOLEAN stream_open_hw(void)
 {
+    g_ch4 = pipa_tune("ch4", 0);
     PHYSICAL_ADDRESS low = { 0 }, high, bound = { 0 };
     high.QuadPart = 0xFFFFFFFFLL;
     g_dma_va = (u8 *)MmAllocateContiguousMemorySpecifyCache(BUFFER_BYTES, low, high, bound, MmNonCached);
@@ -347,6 +353,7 @@ static BOOLEAN stream_open_hw(void)
         20, 2, 16, RATE, 1, 0, { 1, 2, 0, 0, 0, 0, 0, 0 }
     };
     #pragma pack(pop)
+    if (g_ch4) { fmt.ch = 4; fmt.chmap[2] = 4; fmt.chmap[3] = 5; }
     u32 run[3] = { 0, 0, 0 };
     ELISH_APR_ANSWER ans;
 
@@ -1146,12 +1153,42 @@ static BOOLEAN elish_sound_wait_ready(void)
 
 BOOLEAN pipa_sound_ready(void) { if (!elish_sound_wait_ready()) return FALSE; smmu_setup_audio_bypass(); return TRUE; }
 
+/* pipa (1 Jan): test switches. File System32\drivers\pipa-audio\tune, text "key=number" separated by blanks or new
+ * lines; number decimal or 0x hex. Without the file: dflt. */
+u32 pipa_tune(const char *key, u32 dflt)
+{
+    u32 sz = 0, r = dflt, kl = 0;
+    static LONG none;                       /* no such file (the normal case): do not look again until the next start */
+    u8 *b = none ? NULL : elish_load_fw("tune", &sz);
+    if (!b) { none = 1; return dflt; }
+    while (key[kl]) kl++;
+    for (u32 i = 0; i + kl + 1 < sz; i++) {
+        u32 k = 0;
+        if (i && b[i - 1] > ' ') continue;
+        while (k < kl && b[i + k] == (u8)key[k]) k++;
+        if (k != kl || b[i + k] != '=') continue;
+        u32 o = i + kl + 1, v = 0, base = 10;
+        if (o + 1 < sz && b[o] == '0' && b[o + 1] == 'x') { base = 16; o += 2; }
+        for (; o < sz; o++) {
+            u32 c = b[o], d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : 99;
+            if (d >= base) break;
+            v = v * base + d;
+        }
+        r = v;
+        elish_log("tune: %s=0x%x\n", key, r);
+        break;
+    }
+    elish_free_fw(b);
+    return r;
+}
+static u32 g_gain_l = 990, g_gain_r = 495, g_swap;
+
 static void fill_period_from_cyclic(u32 p, u32 *read_off)
 {
     static s16 tmp[PERIOD_BYTES / 2];   /* one playback thread */
     u8 *dst = g_dma_va + 4096 * p;
     if (!g_cyclic_buf || !g_cyclic_size) {
-        RtlZeroMemory(dst, PERIOD_BYTES);
+        RtlZeroMemory(dst, g_ch4 ? PERIOD_BYTES * 2 : PERIOD_BYTES);
     } else {
         u32 off = *read_off;
         u32 first = g_cyclic_size - off;
@@ -1164,17 +1201,23 @@ static void fill_period_from_cyclic(u32 p, u32 *read_off)
             RtlCopyMemory((u8 *)tmp + first, g_cyclic_buf, PERIOD_BYTES - first);
             off = PERIOD_BYTES - first;
         }
-        /* pipa (29 Dec): a sample at full scale makes the right pair (slot 1) crackle, the left pair not; measured
-         * with the microphone: clean up to 0.97, +17 dB of noise at 1.0. Overflows somewhere after the ADSP
-         * stream input. Keep both sides at 0.95. */
-        for (u32 i = 0; i < PERIOD_BYTES / 2; i++) tmp[i] = (s16)(((s32)tmp[i] * 31130) / 32768);
-        RtlCopyMemory(dst, tmp, PERIOD_BYTES);
+        /* pipa (1 Jan): the right channel (TDM slot 1) reaches its two amps with twice the level and overflows above half
+         * scale: heard by ear, crackle from 51 % of full scale and not at 47.5 %, and right at 40 % as loud as left at
+         * 80 %. Where the factor comes from is not known. So: right at half level, which also makes both sides equal. */
+        for (u32 i = 0; i + 1 < PERIOD_BYTES / 2; i += 2) {
+            s32 l = ((s32)tmp[i] * (s32)g_gain_l) / 1000, r = ((s32)tmp[i + 1] * (s32)g_gain_r) / 1000;
+            tmp[i] = (s16)(g_swap ? r : l); tmp[i + 1] = (s16)(g_swap ? l : r);
+        }
+        if (g_ch4) {
+            s16 *d = (s16 *)dst;
+            for (u32 i = 0; i + 1 < PERIOD_BYTES / 2; i += 2) { d[i * 2] = d[i * 2 + 2] = tmp[i]; d[i * 2 + 1] = d[i * 2 + 3] = tmp[i + 1]; }
+        } else RtlCopyMemory(dst, tmp, PERIOD_BYTES);
         *read_off = off;
         InterlockedExchangeAdd64(&g_play_pos, (LONG64)PERIOD_BYTES);
     }
     elish_dsb();
     u32 wr[8] = { (u32)(g_dma_dsp_addr + 4096 * p), (u32)((g_dma_dsp_addr + 4096 * p) >> 32),
-                  g_map_handle, PERIOD_BYTES, p, 0, 0, 0 };
+                  g_map_handle, g_ch4 ? PERIOD_BYTES * 2 : PERIOD_BYTES, p, 0, 0, 0 };
     elish_adsp_apr(APR_SVC_ASM, STREAM_PORT, WRITE_TOKEN | p, ASM_CMD_WRITE_V2, wr, sizeof(wr), 0, NULL);
 }
 
@@ -1186,6 +1229,9 @@ static void PlaybackThread(PVOID ctx)
     elish_log("sound: playback thread started\n");
 #endif
 
+    g_gain_l = pipa_tune("gl", 990); g_gain_r = pipa_tune("gr", 495); g_swap = pipa_tune("swap", 0);
+    if (g_gain_l > 1000) g_gain_l = 1000;
+    if (g_gain_r > 1000) g_gain_r = 1000;
     if (!elish_speaker_start()) {
         elish_log("sound: elish_speaker_start failed\n");
         PsTerminateSystemThread(STATUS_UNSUCCESSFUL);
